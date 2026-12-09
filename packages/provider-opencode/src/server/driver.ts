@@ -134,6 +134,8 @@ export const openCodeUpdateFor = (generation: ProbedOpenCode["generation"]) =>
       args: ["upgrade", "--method", "curl"],
       isCommandPath: isOpenCodeNativeCommandPath,
       requiresCommandPath: true,
+      // `opencode upgrade` with no target resolves OpenCode 2, which the 1.x curl installer refuses.
+      pinLatestVersion: generation !== "v2",
       // The curl installer writes to `$HOME/.opencode/bin`, so point HOME at the install it replaces.
       env: (context) => {
         const home =

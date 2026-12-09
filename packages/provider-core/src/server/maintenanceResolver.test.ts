@@ -33,6 +33,7 @@ import {
   npmGlobalPrefixFromCommandPath,
   parseChocolateyLatestVersion,
   parseHomebrewLatestVersion,
+  resolveLatestProviderUpdateAction,
   resolveLatestProviderVersion,
   resolvePackageManagedProviderMaintenance,
   resolveProviderMaintenanceCapabilitiesEffect,
@@ -3141,4 +3142,22 @@ it("pins only owned package-manager installs and preserves their execution conte
     ).toBeNull();
   }
   expect(makeTargetedProviderUpdateAction(capabilities, "2.0.0; rm -rf /")).toBeNull();
+});
+
+it("pins the resolved latest version into a pinned native update", () => {
+  const capabilities = makeProviderMaintenanceCapabilities({
+    provider: ProviderDriverKind.make("opencode"),
+    packageName: "opencode-ai",
+    updateExecutable: "/home/me/.opencode/bin/opencode",
+    updateArgs: ["upgrade", "--method", "curl"],
+    updateLockKey: "opencode-native-pinned",
+    platform: "linux",
+  });
+  const pinned = resolveLatestProviderUpdateAction(capabilities, "1.19.6");
+  expect(pinned?.args).toEqual(["upgrade", "1.19.6", "--method", "curl"]);
+  expect(pinned?.command).toBe("/home/me/.opencode/bin/opencode upgrade 1.19.6 --method curl");
+  expect(resolveLatestProviderUpdateAction(capabilities, null)).toBe(capabilities.update);
+  expect(resolveLatestProviderUpdateAction(capabilities, "1.19.6; rm -rf /")).toBe(
+    capabilities.update,
+  );
 });

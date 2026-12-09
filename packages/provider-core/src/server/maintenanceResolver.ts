@@ -95,6 +95,12 @@ export interface PackageManagedProviderMaintenanceDefinition {
     readonly isCommandPath?: (commandPath: string) => boolean;
     /** The updater cannot detect installs outside `isCommandPath`, so leave those manual-only. */
     readonly requiresCommandPath?: boolean;
+    /**
+     * The updater picks the newest release across major versions when given no target, and the
+     * installer for this generation refuses the newer major. Pin the resolved latest version
+     * (inserted after the first arg) so the update stays inside the installed generation.
+     */
+    readonly pinLatestVersion?: boolean;
     readonly env?:
       | NodeJS.ProcessEnv
       | ((context: ProviderMaintenanceResolutionContext) => NodeJS.ProcessEnv);
@@ -130,6 +136,8 @@ function quoteUpdateExecutable(executable: string, platform: NodeJS.Platform): s
   // Windows terminals default to PowerShell, where a quoted executable needs &.
   return platform === "win32" && quoted !== executable ? `& ${quoted}` : quoted;
 }
+
+const PINNED_NATIVE_LOCK_SUFFIX = "-pinned";
 
 export function makeProviderMaintenanceCapabilities(input: {
   readonly provider: ProviderDriverKind;
@@ -206,6 +214,13 @@ export function resolveLatestProviderUpdateAction(
   latestVersion: string | null,
 ): ProviderMaintenanceCommandAction | null {
   const update = capabilities.update;
+  if (update?.lockKey.endsWith(PINNED_NATIVE_LOCK_SUFFIX) && latestVersion !== null) {
+    if (!/^\d+\.\d+\.\d+$/.test(latestVersion)) return update;
+    const first = update.args[0]!;
+    const args = [first, latestVersion, ...update.args.slice(1)];
+    const command = update.command.replace(` ${first} `, ` ${first} ${latestVersion} `);
+    return { ...update, args, command };
+  }
   if (update?.lockKey !== "pnpm-global" || latestVersion === null) return update;
   return makeTargetedProviderUpdateAction(capabilities, latestVersion) ?? update;
 }
@@ -964,7 +979,7 @@ export const resolvePackageManagedProviderMaintenance = Effect.fn(
         packageName,
         updateExecutable: context.resolvedCommandPath,
         updateArgs: nativeUpdate.args,
-        updateLockKey: `${definition.provider}-native`,
+        updateLockKey: `${definition.provider}-native${nativeUpdate.pinLatestVersion ? PINNED_NATIVE_LOCK_SUFFIX : ""}`,
         platform: context.platform,
         ...(nativeEnv
           ? { env: typeof nativeEnv === "function" ? nativeEnv(context) : nativeEnv }
