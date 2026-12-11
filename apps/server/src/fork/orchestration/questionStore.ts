@@ -87,6 +87,8 @@ export interface QuestionRow {
   readonly questionId: string;
   readonly rootThreadId: string;
   readonly askerThreadId: string;
+  readonly askerTaskId: string | null;
+  readonly askerRunId: string | null;
   readonly askerDepth: number;
   readonly targetThreadId: string;
   readonly escalatedFrom: string | null;
@@ -111,6 +113,8 @@ interface QuestionDb {
   readonly question_id: string;
   readonly root_thread_id: string;
   readonly asker_thread_id: string;
+  readonly asker_task_id: string | null;
+  readonly asker_run_id: string | null;
   readonly asker_depth: number;
   readonly target_thread_id: string;
   readonly escalated_from: string | null;
@@ -145,6 +149,8 @@ const toQuestion = (row: QuestionDb): QuestionRow => ({
   questionId: row.question_id,
   rootThreadId: row.root_thread_id,
   askerThreadId: row.asker_thread_id,
+  askerTaskId: row.asker_task_id,
+  askerRunId: row.asker_run_id,
   askerDepth: row.asker_depth,
   targetThreadId: row.target_thread_id,
   escalatedFrom: row.escalated_from,
@@ -189,6 +195,8 @@ export interface AskInput {
   readonly questionId: string;
   readonly rootThreadId: string;
   readonly askerThreadId: string;
+  readonly askerTaskId: string | null;
+  readonly askerRunId: string | null;
   readonly askerDepth: number;
   readonly targetThreadId: string;
   readonly question: string;
@@ -391,11 +399,12 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
           const refused = yield* admit(input.rootThreadId, input.askerThreadId);
           if (refused !== null) return { _tag: refused } as const;
           yield* sql`INSERT INTO fork_orch_questions (
-              question_id, root_thread_id, asker_thread_id, asker_depth, target_thread_id, escalated_from,
-              question, context, options_json, blocking, status, request_namespace, client_request_id,
-              revision, created_at
+              question_id, root_thread_id, asker_thread_id, asker_task_id, asker_run_id, asker_depth,
+              target_thread_id, escalated_from, question, context, options_json, blocking, status,
+              request_namespace, client_request_id, revision, created_at
             ) VALUES (
-              ${input.questionId}, ${input.rootThreadId}, ${input.askerThreadId}, ${input.askerDepth},
+              ${input.questionId}, ${input.rootThreadId}, ${input.askerThreadId}, ${input.askerTaskId},
+              ${input.askerRunId}, ${input.askerDepth},
               ${input.targetThreadId}, NULL, ${input.question}, ${input.context},
               ${optionsJson(input.options)},
               ${input.blocking ? 1 : 0}, 'open', ${input.requestNamespace}, ${input.clientRequestId ?? null},
@@ -501,6 +510,8 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
   const escalate = (input: {
     readonly questionId: string;
     readonly by: string;
+    readonly byTaskId: string | null;
+    readonly byRunId: string | null;
     readonly byDepth: number;
     readonly newQuestionId: string;
     readonly targetThreadId: string;
@@ -528,10 +539,12 @@ export const makeQuestionQueries = ({ sql, now, query, insertOutbox, guard }: De
           const at = yield* now;
           const built = input.build(origin);
           yield* sql`INSERT INTO fork_orch_questions (
-              question_id, root_thread_id, asker_thread_id, asker_depth, target_thread_id, escalated_from,
-              question, context, options_json, blocking, status, request_namespace, revision, created_at
+              question_id, root_thread_id, asker_thread_id, asker_task_id, asker_run_id, asker_depth,
+              target_thread_id, escalated_from, question, context, options_json, blocking, status,
+              request_namespace, revision, created_at
             ) VALUES (
-              ${input.newQuestionId}, ${origin.rootThreadId}, ${input.by}, ${input.byDepth},
+              ${input.newQuestionId}, ${origin.rootThreadId}, ${input.by}, ${input.byTaskId},
+              ${input.byRunId}, ${input.byDepth},
               ${input.targetThreadId}, ${origin.questionId}, ${built.question}, ${built.context},
               ${optionsJson(origin.options)},
               ${origin.blocking ? 1 : 0}, 'open', ${input.requestNamespace}, 1, ${at}

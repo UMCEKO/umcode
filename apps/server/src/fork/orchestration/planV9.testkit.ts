@@ -125,7 +125,14 @@ const V16_TN8_TRIGGER =
     statement.startsWith("CREATE TRIGGER fork_orch_plan_nodes_tn8 "),
   ) ?? "missing fork_orch_plan_nodes_tn8";
 
+export const V25_TO_V24_STATEMENTS: ReadonlyArray<string> = [
+  "ALTER TABLE fork_orch_questions DROP COLUMN asker_task_id",
+  "ALTER TABLE fork_orch_questions DROP COLUMN asker_run_id",
+  "PRAGMA user_version = 24",
+];
+
 const V24_TO_V23_STATEMENTS: ReadonlyArray<string> = [
+  ...V25_TO_V24_STATEMENTS,
   "DROP TABLE IF EXISTS fork_orch_plan_landed_interfaces",
   "DROP INDEX IF EXISTS fork_orch_plan_findings_active",
   "DROP INDEX IF EXISTS fork_orch_plan_findings_closed_node",

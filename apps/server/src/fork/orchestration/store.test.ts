@@ -43,6 +43,7 @@ import {
   V18_TO_V17_STATEMENTS,
   V21_TO_V20_STATEMENTS,
   V22_TO_V21_STATEMENTS,
+  V25_TO_V24_STATEMENTS,
   V9_RESTORE_STATEMENTS,
 } from "./planV9.testkit.ts";
 import { QUESTION_MIGRATION } from "./questionStore.ts";
@@ -93,7 +94,7 @@ const tempFile = Effect.gen(function* () {
   return path.join(directory, "orchestration.sqlite");
 });
 
-it.effect("migrates a fresh file to version 23 and reopens it", () =>
+it.effect("migrates a fresh file to the latest version and reopens it", () =>
   Effect.gen(function* () {
     const filename = yield* tempFile;
     yield* Effect.gen(function* () {
@@ -109,9 +110,88 @@ it.effect("migrates a fresh file to version 23 and reopens it", () =>
       Effect.provide(Layer.mergeAll(layerFile(filename), NodeSqliteClient.layer({ filename }))),
     );
     expect(seen.version).toBe(KNOWN_VERSION);
-    expect(KNOWN_VERSION).toBe(24);
+    expect(KNOWN_VERSION).toBe(25);
     expect(seen.mode).toMatchObject({ enabled: true, maxDepth: 3, maxActive: 24, revision: 1 });
   }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
+
+it.effect(
+  "migrates v24 questions to v25 and keeps the asker's task and run through ask and escalate",
+  () =>
+    Effect.gen(function* () {
+      const filename = yield* tempFile;
+      yield* Effect.asVoid(OrchStore).pipe(Effect.provide(layerFile(filename)));
+      execRaw(
+        filename,
+        ...V25_TO_V24_STATEMENTS,
+        `INSERT INTO fork_orch_questions (question_id, root_thread_id, asker_thread_id, asker_depth,
+        target_thread_id, question, blocking, status, revision, created_at)
+        VALUES ('q-legacy', 'root', 'thread:asker', 2, 'thread:lead', 'Old?', 1, 'open', 1, 'x')`,
+      );
+      expect(
+        readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
+      ).toBe(24);
+      const rows = yield* Effect.gen(function* () {
+        const store = yield* OrchStore;
+        yield* store.putMode("root", { enabled: true, source: "owner" }, null);
+        const legacy = yield* store.questions.get("q-legacy");
+        yield* store.questions.ask({
+          questionId: "q-new",
+          rootThreadId: "root",
+          askerThreadId: "thread:asker",
+          askerTaskId: "node:task-1",
+          askerRunId: "run:asker-1",
+          askerDepth: 2,
+          targetThreadId: "thread:lead",
+          question: "New?",
+          context: null,
+          options: [],
+          blocking: true,
+          requestNamespace: "provider:thread:asker",
+          clientRequestId: undefined,
+          noteText: "note",
+        });
+        yield* store.questions.escalate({
+          questionId: "q-new",
+          by: "thread:lead",
+          byTaskId: "node:lead-task",
+          byRunId: "run:lead-1",
+          byDepth: 1,
+          newQuestionId: "q-up",
+          targetThreadId: "root",
+          requestNamespace: "provider:thread:lead",
+          build: (origin) => ({
+            question: origin.question,
+            context: null,
+            noteText: "note",
+            noticeText: null,
+          }),
+        });
+        return {
+          legacy,
+          asked: yield* store.questions.get("q-new"),
+          escalated: yield* store.questions.get("q-up"),
+        };
+      }).pipe(Effect.provide(layerFile(filename)));
+      expect(rows.legacy).toMatchObject({
+        questionId: "q-legacy",
+        askerTaskId: null,
+        askerRunId: null,
+      });
+      expect(rows.asked).toMatchObject({
+        askerThreadId: "thread:asker",
+        askerTaskId: "node:task-1",
+        askerRunId: "run:asker-1",
+      });
+      expect(rows.escalated).toMatchObject({
+        askerThreadId: "thread:lead",
+        askerTaskId: "node:lead-task",
+        askerRunId: "run:lead-1",
+      });
+      expect(
+        readRows<{ user_version: number }>(filename, "PRAGMA user_version")[0]?.user_version,
+      ).toBe(KNOWN_VERSION);
+    }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
 );
 
 it.effect("refuses a file from a newer build", () =>

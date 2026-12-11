@@ -368,6 +368,16 @@ export function delegatedTaskAwaitsWork(
   );
 }
 
+/** Every run of the follow-up is held in the queue or cancelled unstarted, so its prompt has not run. */
+export function delegatedTaskHeld(runs: ReadonlyArray<OrchestrationV2Run>): boolean {
+  return (
+    runs.length > 0 &&
+    runs.every(
+      (run) => cancelledBeforeStart(run) || (run.status === "queued" && run.queueHeld === true),
+    )
+  );
+}
+
 /** A follow-up task's latest run, passing over queued work it no longer waits on, as the original task does. */
 export function delegatedTaskResultRun(
   runs: ReadonlyArray<OrchestrationV2Run>,

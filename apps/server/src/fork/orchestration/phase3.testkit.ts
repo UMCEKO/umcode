@@ -29,6 +29,7 @@ export interface WorldRun {
   readonly ordinal: number;
   status: string;
   queueHeld?: boolean;
+  delegatedTaskId?: string;
 }
 
 export interface WorldMessage {

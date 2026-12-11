@@ -1529,6 +1529,8 @@ const askFrom = (
     questionId: id,
     rootThreadId: "root",
     askerThreadId: asker,
+    askerTaskId: null,
+    askerRunId: null,
     askerDepth: 3,
     targetThreadId: target,
     question: `question ${id}`,

@@ -391,6 +391,8 @@ it.effect("frees the slot of a settled script worker for the next attempt at the
       questionId: "q-worker",
       rootThreadId: "root",
       askerThreadId: "worker-a",
+      askerTaskId: null,
+      askerRunId: null,
       askerDepth: 1,
       targetThreadId: "root",
       question: "which branch?",

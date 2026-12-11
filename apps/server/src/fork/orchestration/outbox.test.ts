@@ -656,7 +656,7 @@ const spyEnv = (fake: FakeWorld, inputs: Array<SentInput>) =>
 
 const expectedDelivery: Record<OutboxKind, ReturnType<(typeof DELIVERY)[OutboxKind]>> = {
   question_answer: { mode: "auto", continuesDelegatedWork: true },
-  parent_question: { mode: "auto", continuesDelegatedWork: true },
+  parent_question: { mode: "auto", continuesDelegatedWork: "for_asker" },
   unpark: { mode: "queue", continuesDelegatedWork: true },
   plan_decision: { mode: "queue", continuesDelegatedWork: true },
   failover: { mode: "queue", continuesDelegatedWork: true },
@@ -726,12 +726,9 @@ it.effect("sends every note as server provenance with the table's mode and conti
           createdBy,
           creationSource: "server",
         });
-        expect("continuesDelegatedWork" in input, kind).toBe(
-          expectedDelivery[kind].continuesDelegatedWork,
-        );
-        if (expectedDelivery[kind].continuesDelegatedWork) {
-          expect(input.continuesDelegatedWork, kind).toBe(true);
-        }
+        const expected = expectedDelivery[kind].continuesDelegatedWork;
+        expect(input.continuesDelegatedWork, kind).toBe(expected === false ? undefined : expected);
+        expect("continuesDelegatedWork" in input, kind).toBe(expected !== false);
       }
     }
   }).pipe(Effect.provide(spyEnv(fake, inputs)));

@@ -695,6 +695,8 @@ it.effect(
           questionId: id,
           rootThreadId: ROOT,
           askerThreadId: CHILD,
+          askerTaskId: null,
+          askerRunId: null,
           askerDepth: 1,
           targetThreadId: ROOT,
           question: `question ${id}`,

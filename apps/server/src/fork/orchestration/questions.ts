@@ -1,4 +1,5 @@
-import { OrchestratorMcpFailure, ThreadId } from "@t3tools/contracts";
+import { OrchestratorMcpFailure, type OrchestrationV2Run, ThreadId } from "@t3tools/contracts";
+import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -6,6 +7,7 @@ import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 
+import * as ThreadManagementService from "../../orchestration-v2/ThreadManagementService.ts";
 import { linkOf } from "./context.ts";
 import { deliver } from "./outbox.ts";
 import {
@@ -25,7 +27,7 @@ import {
   unregisterWaiter,
   type Waiter,
 } from "./questionWaiters.ts";
-import { OrchStore } from "./store.ts";
+import { type MemberRow, OrchStore } from "./store.ts";
 import { refusalText } from "./visibility.ts";
 import {
   QUESTION_INLINE_WAIT_MS,
@@ -101,6 +103,51 @@ const memberOf = Effect.fn("OrchQuestions.member")(function* (caller: QuestionCa
     return yield* refuse("t3_orch_question works only for members of an orchestration tree.");
   }
   return member;
+});
+
+const LIVE_RUN = new Set(["preparing", "starting", "running", "waiting"]);
+
+/** The task the asking turn works for; the member's task can lag behind a reused child's newer one. */
+const askingTurnTask = Effect.fn("OrchQuestions.askingTurnTask")(function* (member: MemberRow) {
+  const threads = yield* ThreadManagementService.ThreadManagementService;
+  const threadId = ThreadId.make(member.threadId);
+  const { runs, messages } = yield* threads.getThreadRecords(threadId, ["runs", "messages"], {
+    messageRoles: ["user"],
+    delegatedTaskMessagesOnly: true,
+  });
+  const asking =
+    runs.filter((run) => LIVE_RUN.has(run.status)).toSorted((a, b) => b.ordinal - a.ordinal)[0] ??
+    latestExecutedRun(runs);
+  if (asking === null) return { taskId: member.taskId, runId: null };
+  const runsById = new Map(runs.map((run) => [run.id, run]));
+  const wokenBy = new Map(
+    messages.flatMap((message) =>
+      message.runId === null || message.delegatedCompletion === undefined
+        ? []
+        : [[message.runId, message.delegatedCompletion.parentRunId] as const],
+    ),
+  );
+  // A wake's run works for the task of the run that started the work it reports.
+  const seen = new Set<string>();
+  let run: OrchestrationV2Run | undefined = asking;
+  while (run !== undefined && !seen.has(run.id)) {
+    if (run.delegatedTaskId !== undefined) return { taskId: run.delegatedTaskId, runId: asking.id };
+    seen.add(run.id);
+    const parentRunId = wokenBy.get(run.id);
+    run = parentRunId === undefined ? undefined : runsById.get(parentRunId);
+  }
+  const shell = yield* threads.getThreadShell(threadId);
+  const originalId = shell?.forkedFrom?.type === "node" ? shell.forkedFrom.nodeId : null;
+  const parentThreadId = shell?.lineage.parentThreadId ?? null;
+  if (originalId !== null && parentThreadId !== null) {
+    const { subagents } = yield* threads.getThreadRecords(parentThreadId, ["subagents"], {
+      subagentIds: [originalId],
+    });
+    if (subagents.find((task) => task.id === originalId)?.result === null) {
+      return { taskId: originalId, runId: asking.id };
+    }
+  }
+  return { taskId: null, runId: asking.id };
 });
 
 const pendingFor = (caller: QuestionCaller, row: QuestionRow): string =>
@@ -219,6 +266,7 @@ export const askParent = Effect.fn("OrchQuestions.askParent")(function* (
     } satisfies QuestionToolResult;
   }
   const questionId = yield* newQuestionId;
+  const asking = yield* askingTurnTask(member);
   const blocking = input.blocking ?? true;
   const context = input.context === undefined || input.context === "" ? null : input.context;
   const options = input.options ?? [];
@@ -237,6 +285,8 @@ export const askParent = Effect.fn("OrchQuestions.askParent")(function* (
         questionId,
         rootThreadId: member.rootThreadId,
         askerThreadId: member.threadId,
+        askerTaskId: asking.taskId,
+        askerRunId: asking.runId,
         askerDepth: member.depth,
         targetThreadId: target.threadId,
         question: text,
@@ -348,12 +398,15 @@ export const escalateQuestion = Effect.fn("OrchQuestions.escalate")(function* (
     return yield* refuse("Nobody above you can take this question; answer it yourself.");
   }
   const newId = yield* newQuestionId;
+  const asking = yield* askingTurnTask(member);
   const roleLabel = roleLabelOf(member);
   const outcome = yield* store.withThreadLock(
     target.threadId,
     store.questions.escalate({
       questionId: input.questionId,
       by: caller.threadId,
+      byTaskId: asking.taskId,
+      byRunId: asking.runId,
       byDepth: member.depth,
       newQuestionId: newId,
       targetThreadId: target.threadId,

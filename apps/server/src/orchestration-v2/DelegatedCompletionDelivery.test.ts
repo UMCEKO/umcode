@@ -15,7 +15,9 @@ import {
   MessageId,
   type ModelSelection,
   NodeId,
+  type OrchestrationV2Command,
   type OrchestrationV2Run,
+  type OrchestrationV2Subagent,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
@@ -4429,6 +4431,885 @@ it.layer(Layer.merge(layerTest, ProviderContinuationRequests.layer))(
         );
         const followupA = childTasks.find((task) => task.id === runA.delegatedTaskId);
         assert.equal(followupA?.result, "FINAL REPORT: BUILD-DONE");
+      }),
+    );
+
+    // Steering checks the live session, which these tests have no provider for.
+    const stubLiveSessions = Effect.gen(function* () {
+      const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      const spy = vi.spyOn(sessions, "get").mockReturnValue(
+        Effect.succeedSome({
+          providerSession: { capabilities: CodexProviderCapabilitiesV2 },
+        } as unknown as ProviderAdapter.ProviderAdapterV2SessionRuntime),
+      );
+      yield* Effect.addFinalizer(() => Effect.sync(() => spy.mockRestore()));
+    });
+
+    const seedFinishedChild = (name: string) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const now = yield* DateTime.now;
+        const parentThreadId = ThreadId.make(`thread:${name}-parent`);
+        const projectId = ProjectId.make(`project:${name}`);
+        const parentRunId = RunId.make(`run:${name}-parent`);
+        const rootNodeId = NodeId.make(`node:${name}-parent`);
+        yield* seedParentWithTerminalTask({
+          threadId: parentThreadId,
+          projectId,
+          runId: parentRunId,
+          rootNodeId,
+          taskId: NodeId.make(`node:${name}-seed`),
+          deliveryState: "acknowledged",
+          now,
+        });
+        const child = yield* seedRestartCancelledChild({
+          parentThreadId,
+          projectId,
+          parentRunId,
+          rootNodeId,
+          name: `${name}-child`,
+          completionWake: "always",
+          continuationPending: false,
+          runStatus: "completed",
+          now,
+        });
+        yield* orchestrator.recoverDelegatedTasks;
+        const dispatchToChild = (
+          step: string,
+          extra: Partial<Extract<OrchestrationV2Command, { readonly type: "message.dispatch" }>>,
+        ) =>
+          Effect.gen(function* () {
+            const messageId = MessageId.make(`message:${name}-${step}`);
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "agent",
+              creationSource: "server",
+              commandId: CommandId.make(`command:${name}-${step}`),
+              threadId: child.childThreadId,
+              messageId,
+              text: step,
+              attachments: [],
+              dispatchMode: { type: "queue_after_active" },
+              ...extra,
+            });
+            const projection = yield* orchestrator.getThreadProjection(child.childThreadId);
+            const runId = projection.messages.find((message) => message.id === messageId)?.runId;
+            return projection.runs.find((run) => run.id === runId)!;
+          });
+        const endRun = (step: string, run: OrchestrationV2Run, text: string) =>
+          eventSink.write({
+            commandId: reconcileCommandId(`${name}-${step}-ended`),
+            events: [
+              {
+                id: EventId.make(`event:${name}-answer-${step}`),
+                type: "message.updated",
+                threadId: child.childThreadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: {
+                  id: MessageId.make(`message:${name}-answer-${step}`),
+                  threadId: child.childThreadId,
+                  runId: run.id,
+                  nodeId: null,
+                  role: "assistant",
+                  text,
+                  attachments: [],
+                  streaming: false,
+                  createdBy: "agent",
+                  creationSource: "server",
+                  createdAt: now,
+                  updatedAt: now,
+                },
+              },
+              {
+                id: EventId.make(`event:${name}-completed-${step}`),
+                type: "run.updated",
+                threadId: child.childThreadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+              },
+            ],
+          });
+        const childTasks = Effect.gen(function* () {
+          yield* orchestrator.recoverDelegatedTasks;
+          return (yield* orchestrator.getThreadProjection(parentThreadId)).subagents.filter(
+            (task) => task.childThreadId === child.childThreadId,
+          );
+        });
+        const grandchild = (step: string, run: Pick<OrchestrationV2Run, "id">) => ({
+          id: NodeId.make(`node:${name}-grandchild-${step}`),
+          threadId: child.childThreadId,
+          runId: run.id,
+          parentNodeId: NodeId.make(`node:${name}-child-root`),
+          origin: "app_owned" as const,
+          createdBy: "agent" as const,
+          driver,
+          providerInstanceId: modelSelection.instanceId,
+          providerThreadId: null,
+          childThreadId: ThreadId.make(`thread:${name}-grandchild-${step}`),
+          nativeTaskRef: null,
+          prompt: `Do step ${step}.`,
+          title: null,
+          model: null,
+          completionWake: "always" as const,
+          status: "running" as const,
+          result: null,
+          startedAt: now,
+          completedAt: null,
+          updatedAt: now,
+        });
+        const writeTask = (step: string, threadId: ThreadId, task: OrchestrationV2Subagent) =>
+          eventSink.write({
+            commandId: reconcileCommandId(`${name}-task-${step}`),
+            events: [
+              {
+                id: EventId.make(`event:${name}-task-${step}`),
+                type: "subagent.updated",
+                threadId,
+                ...(task.runId === null ? {} : { runId: task.runId }),
+                nodeId: task.id,
+                driver,
+                providerInstanceId: modelSelection.instanceId,
+                occurredAt: now,
+                payload: task,
+              },
+            ],
+          });
+        const holdRun = (step: string, run: OrchestrationV2Run, queueHeld: boolean) =>
+          eventSink.write({
+            commandId: reconcileCommandId(`${name}-${step}`),
+            events: [
+              {
+                id: EventId.make(`event:${name}-${step}`),
+                type: "run.updated",
+                threadId: child.childThreadId,
+                runId: run.id,
+                occurredAt: now,
+                payload: { ...run, queueHeld },
+              },
+            ],
+          });
+        const sessionId = ProviderSessionId.make(`session:${name}`);
+        let turnOrdinal = 0;
+        // A running provider turn on a steering-capable session, so an automatic send steers into it.
+        const makeSteerable = (step: string, run: OrchestrationV2Run) =>
+          Effect.gen(function* () {
+            const projection = yield* orchestrator.getThreadProjection(child.childThreadId);
+            const current = projection.runs.find((row) => row.id === run.id)!;
+            const providerThread = projection.providerThreads.find(
+              (thread) => thread.id === current.providerThreadId,
+            )!;
+            const running = { ...current, status: "running" as const, startedAt: now };
+            turnOrdinal += 1;
+            yield* eventSink.write({
+              commandId: reconcileCommandId(`${name}-${step}-steerable`),
+              events: [
+                {
+                  id: EventId.make(`event:${name}-${step}-session`),
+                  type: "provider-session.attached",
+                  threadId: child.childThreadId,
+                  occurredAt: now,
+                  payload: {
+                    id: sessionId,
+                    driver,
+                    providerInstanceId: modelSelection.instanceId,
+                    status: "ready",
+                    cwd: "/repo",
+                    model: modelSelection.model,
+                    capabilities: CodexProviderCapabilitiesV2,
+                    createdAt: now,
+                    updatedAt: now,
+                    lastError: null,
+                  },
+                },
+                {
+                  id: EventId.make(`event:${name}-${step}-provider-thread`),
+                  type: "provider-thread.updated",
+                  threadId: child.childThreadId,
+                  occurredAt: now,
+                  payload: { ...providerThread, providerSessionId: sessionId, status: "active" },
+                },
+                {
+                  id: EventId.make(`event:${name}-${step}-running`),
+                  type: "run.updated",
+                  threadId: child.childThreadId,
+                  runId: run.id,
+                  occurredAt: now,
+                  payload: running,
+                },
+                {
+                  id: EventId.make(`event:${name}-${step}-turn`),
+                  type: "provider-turn.updated",
+                  threadId: child.childThreadId,
+                  runId: run.id,
+                  occurredAt: now,
+                  payload: {
+                    id: ProviderTurnId.make(`provider-turn:${name}:${step}`),
+                    providerThreadId: providerThread.id,
+                    nodeId: current.rootNodeId!,
+                    runAttemptId: current.activeAttemptId!,
+                    nativeTurnRef: {
+                      driver,
+                      nativeId: `native:${name}:${step}`,
+                      strength: "strong",
+                    },
+                    ordinal: turnOrdinal,
+                    status: "running",
+                    startedAt: now,
+                    completedAt: null,
+                  },
+                },
+              ],
+            });
+            return running;
+          });
+        // The run that started subagents owes this wake for them, as offering a delivery records.
+        const openCohort = (
+          step: string,
+          run: OrchestrationV2Run,
+          generation: number,
+          taskIds: ReadonlyArray<NodeId>,
+        ) =>
+          Effect.gen(function* () {
+            const current = (yield* orchestrator.getThreadProjection(
+              child.childThreadId,
+            )).runs.find((row) => row.id === run.id)!;
+            yield* eventSink.write({
+              commandId: reconcileCommandId(`${name}-${step}-cohort`),
+              events: [
+                {
+                  id: EventId.make(`event:${name}-${step}-cohort`),
+                  type: "run.updated",
+                  threadId: child.childThreadId,
+                  runId: run.id,
+                  occurredAt: now,
+                  payload: {
+                    ...current,
+                    delegatedCompletion: {
+                      disposition: "open",
+                      nextGeneration: generation + 1,
+                      delivery: {
+                        generation,
+                        messageId: MessageId.make(`message:${name}-${step}`),
+                        taskIds: [...taskIds],
+                      },
+                    },
+                  },
+                },
+              ],
+            });
+            return { parentRunId: run.id, generation, taskIds: [...taskIds] };
+          });
+        return {
+          now,
+          parentThreadId,
+          child,
+          dispatchToChild,
+          holdRun,
+          makeSteerable,
+          openCohort,
+          parentSend: (step: string) =>
+            dispatchToChild(step, { creationSource: "mcp", senderThreadId: parentThreadId }),
+          endRun,
+          childTasks,
+          grandchild,
+          writeTask,
+        };
+      });
+
+    it.effect("keeps a follow-up open while subagents its child question turn started run", () =>
+      Effect.gen(function* () {
+        const lead = yield* seedFinishedChild("followup-question-hold");
+        const { child, dispatchToChild, endRun, childTasks } = lead;
+        const writeGrandchild = (step: string, task: OrchestrationV2Subagent) =>
+          lead.writeTask(step, child.childThreadId, task);
+
+        // Follow-up A delegates to subagent #1 and ends its turn waiting on it.
+        const runA = yield* lead.parentSend("a");
+        const first = lead.grandchild("first", runA);
+        yield* writeGrandchild("first-started", first);
+        yield* endRun("a", runA, "DELEGATED");
+        // Follow-up B is newer and settles while A still waits.
+        const runB = yield* lead.parentSend("b");
+        yield* endRun("b", runB, "NOTED");
+        const expectedTaskIds = [child.taskId, runA.delegatedTaskId!, runB.delegatedTaskId!];
+        const beforeWakes = yield* childTasks;
+        assert.equal(beforeWakes.find((task) => task.id === runB.delegatedTaskId)?.result, "NOTED");
+        assert.equal(
+          beforeWakes.find((task) => task.id === runA.delegatedTaskId)?.status,
+          "running",
+        );
+
+        // A note that continues delegated work joins A instead of opening a third task.
+        const continued = yield* dispatchToChild("continued", { continuesDelegatedWork: true });
+        assert.equal(continued.delegatedTaskId, runA.delegatedTaskId);
+        yield* endRun("continued", continued, "STILL WAITING");
+        // A question from the child's own subagent joins A, and its turn delegates subagent #2.
+        const question = yield* dispatchToChild("question", {
+          continuesDelegatedWork: { forChildThreadId: first.childThreadId },
+        });
+        assert.equal(question.delegatedTaskId, runA.delegatedTaskId);
+        const second = lead.grandchild("second", question);
+        yield* writeGrandchild("second-started", second);
+        yield* endRun("question", question, "ANSWERED MY CHILD");
+        const wake = yield* dispatchToChild("wake", {
+          notification: {
+            source: { kind: "command" },
+            outcome: "completed",
+            summary: 'Command "lint" finished',
+          },
+        });
+        assert.equal(wake.delegatedTaskId, runA.delegatedTaskId);
+        yield* endRun("wake", wake, "FINAL REPORT: STEP-DONE");
+        const whileWaiting = yield* childTasks;
+        assert.deepEqual(
+          whileWaiting.map((task) => task.id).toSorted(),
+          expectedTaskIds.toSorted(),
+        );
+        assert.equal(
+          whileWaiting.find((task) => task.id === runA.delegatedTaskId)?.status,
+          "running",
+        );
+
+        // Subagent #1 ends; the one the question turn started still holds A.
+        yield* writeGrandchild("first-ended", {
+          ...first,
+          status: "completed",
+          result: "FIRST-DONE",
+          completedAt: lead.now,
+        });
+        assert.equal(
+          (yield* childTasks).find((task) => task.id === runA.delegatedTaskId)?.status,
+          "running",
+          "the follow-up settled while the question turn's subagent still ran",
+        );
+        yield* writeGrandchild("second-ended", {
+          ...second,
+          status: "completed",
+          result: "SECOND-DONE",
+          completedAt: lead.now,
+        });
+        assert.equal(
+          (yield* childTasks).find((task) => task.id === runA.delegatedTaskId)?.result,
+          "FINAL REPORT: STEP-DONE",
+        );
+
+        // With every task settled, a question opens no task on the parent.
+        const lateQuestion = yield* dispatchToChild("late-question", {
+          continuesDelegatedWork: { forChildThreadId: first.childThreadId },
+        });
+        assert.isUndefined(lateQuestion.delegatedTaskId);
+        yield* endRun("late-question", lateQuestion, "ANSWERED AGAIN");
+        assert.deepEqual(
+          (yield* childTasks).map((task) => task.id).toSorted(),
+          expectedTaskIds.toSorted(),
+        );
+      }),
+    );
+
+    it.effect("leaves a held follow-up to its own prompt when a question or wake arrives", () =>
+      Effect.gen(function* () {
+        const lead = yield* seedFinishedChild("followup-held-question");
+        const { child, dispatchToChild, endRun, childTasks } = lead;
+        // The lead is busy with its own turn, so the parent's follow-up queues, then is held.
+        yield* dispatchToChild("busy", {});
+        const runH = yield* lead.parentSend("held");
+        assert.equal(runH.status, "queued");
+        yield* lead.holdRun("held-paused", runH, true);
+        const heldTask = () =>
+          childTasks.pipe(
+            Effect.map((tasks) => tasks.find((task) => task.id === runH.delegatedTaskId)),
+          );
+        assert.equal((yield* heldTask())?.status, "idle");
+
+        const asker = lead.grandchild("asker", { id: child.childRunId });
+        yield* lead.writeTask("asker-started", child.childThreadId, asker);
+        const question = yield* dispatchToChild("question", {
+          continuesDelegatedWork: { forChildThreadId: asker.childThreadId },
+        });
+        assert.isUndefined(question.delegatedTaskId);
+        yield* endRun("question", question, "ANSWERED MY CHILD");
+        const wake = yield* dispatchToChild("wake", {
+          notification: {
+            source: { kind: "command" },
+            outcome: "completed",
+            summary: 'Command "lint" finished',
+          },
+        });
+        assert.notEqual(wake.delegatedTaskId, runH.delegatedTaskId);
+        yield* endRun("wake", wake, "LINT DONE");
+        const stillHeld = yield* heldTask();
+        assert.equal(stillHeld?.status, "idle");
+        assert.isNull(stillHeld?.result ?? null);
+
+        yield* lead.holdRun("held-released", runH, false);
+        yield* endRun("held", runH, "HELD-DONE");
+        assert.equal((yield* heldTask())?.result, "HELD-DONE");
+      }),
+    );
+
+    it.effect("routes a question to the follow-up whose run started the asking child", () =>
+      Effect.gen(function* () {
+        const lead = yield* seedFinishedChild("followup-question-owner");
+        const { child, dispatchToChild, endRun, childTasks } = lead;
+        const writeGrandchild = (step: string, task: OrchestrationV2Subagent) =>
+          lead.writeTask(step, child.childThreadId, task);
+        const finished = (task: OrchestrationV2Subagent) => ({
+          ...task,
+          status: "completed" as const,
+          result: "DONE",
+          completedAt: lead.now,
+        });
+        const taskOf = (run: OrchestrationV2Run) =>
+          childTasks.pipe(
+            Effect.map((tasks) => tasks.find((task) => task.id === run.delegatedTaskId)),
+          );
+
+        // Follow-ups A and then B each delegate a subagent and wait on it.
+        const runA = yield* lead.parentSend("a");
+        const a1 = lead.grandchild("a1", runA);
+        yield* writeGrandchild("a1-started", a1);
+        yield* endRun("a", runA, "A WAITING");
+        const runB = yield* lead.parentSend("b");
+        const b1 = lead.grandchild("b1", runB);
+        yield* writeGrandchild("b1-started", b1);
+        yield* endRun("b", runB, "B WAITING");
+
+        // A's subagent asks; the answer turn belongs to A and starts a replacement subagent.
+        const question = yield* dispatchToChild("question", {
+          continuesDelegatedWork: { forChildThreadId: a1.childThreadId },
+        });
+        assert.equal(question.delegatedTaskId, runA.delegatedTaskId);
+        const a2 = lead.grandchild("a2", question);
+        yield* writeGrandchild("a2-started", a2);
+        yield* endRun("question", question, "A ANSWERED");
+
+        yield* writeGrandchild("a1-ended", finished(a1));
+        assert.equal((yield* taskOf(runA))?.status, "running");
+        yield* writeGrandchild("b1-ended", finished(b1));
+        assert.equal((yield* taskOf(runB))?.result, "B WAITING");
+        assert.equal(
+          (yield* taskOf(runA))?.status,
+          "running",
+          "A settled while the subagent its question turn started still ran",
+        );
+        yield* writeGrandchild("a2-ended", finished(a2));
+        assert.equal((yield* taskOf(runA))?.result, "A ANSWERED");
+      }),
+    );
+
+    it.effect("keeps a question from a settled task's child off another open follow-up", () =>
+      Effect.gen(function* () {
+        const lead = yield* seedFinishedChild("followup-question-settled");
+        const { child, dispatchToChild, endRun, childTasks } = lead;
+        const asker = lead.grandchild("asker", { id: child.childRunId });
+        yield* lead.writeTask("asker-started", child.childThreadId, asker);
+        const runB = yield* lead.parentSend("b");
+        const b1 = lead.grandchild("b1", runB);
+        yield* lead.writeTask("b1-started", child.childThreadId, b1);
+        yield* endRun("b", runB, "B WAITING");
+
+        const question = yield* dispatchToChild("question", {
+          continuesDelegatedWork: { forChildThreadId: asker.childThreadId },
+        });
+        assert.isUndefined(question.delegatedTaskId);
+        yield* endRun("question", question, "ANSWERED");
+        const tasks = yield* childTasks;
+        assert.deepEqual(
+          tasks.map((task) => task.id).toSorted(),
+          [child.taskId, runB.delegatedTaskId!].toSorted(),
+        );
+        assert.equal(tasks.find((task) => task.id === runB.delegatedTaskId)?.status, "running");
+      }),
+    );
+
+    it.effect(
+      "steers a child's question only into a turn of the follow-up its asker works for",
+      () =>
+        Effect.gen(function* () {
+          yield* stubLiveSessions;
+          const lead = yield* seedFinishedChild("followup-question-steer");
+          const { child, dispatchToChild, endRun, childTasks } = lead;
+          const writeGrandchild = (step: string, task: OrchestrationV2Subagent) =>
+            lead.writeTask(step, child.childThreadId, task);
+          const finished = (task: OrchestrationV2Subagent) => ({
+            ...task,
+            status: "completed" as const,
+            result: "DONE",
+            completedAt: lead.now,
+          });
+          const taskOf = (run: OrchestrationV2Run) =>
+            childTasks.pipe(
+              Effect.map((tasks) => tasks.find((task) => task.id === run.delegatedTaskId)),
+            );
+          const askFrom = (step: string, asker: OrchestrationV2Subagent) =>
+            dispatchToChild(step, {
+              deliveryIntent: "auto",
+              dispatchMode: { type: "start_immediately" },
+              continuesDelegatedWork: {
+                forChildThreadId: asker.childThreadId!,
+                forChildTaskId: asker.id,
+              },
+            });
+
+          // Follow-up A waits on its subagent; follow-up B is mid-turn.
+          const runA = yield* lead.parentSend("a");
+          const ga = lead.grandchild("ga", runA);
+          yield* writeGrandchild("ga-started", ga);
+          yield* endRun("a", runA, "A WAITING");
+          const runB = yield* lead.makeSteerable("b", yield* lead.parentSend("b"));
+
+          // A's subagent asks: the answer queues behind B's turn and runs for A.
+          const question = yield* askFrom("question", ga);
+          assert.notEqual(question.id, runB.id, "the question steered into B's turn");
+          assert.equal(question.delegatedTaskId, runA.delegatedTaskId);
+          const replacement = lead.grandchild("replacement", question);
+          yield* writeGrandchild("replacement-started", replacement);
+          yield* endRun("question", question, "A ANSWERED");
+          yield* endRun("b", runB, "B DONE");
+          assert.equal((yield* taskOf(runB))?.result, "B DONE");
+
+          // While A's own turn runs, the next question from A's subagent steers into it.
+          const continued = yield* dispatchToChild("continued", { continuesDelegatedWork: true });
+          assert.equal(continued.delegatedTaskId, runA.delegatedTaskId);
+          const runningA = yield* lead.makeSteerable("continued", continued);
+          const steered = yield* askFrom("steered", ga);
+          assert.equal(steered.id, runningA.id);
+          yield* endRun("continued", runningA, "A STILL WAITING");
+
+          yield* writeGrandchild("ga-ended", finished(ga));
+          assert.equal(
+            (yield* taskOf(runA))?.status,
+            "running",
+            "A settled while the subagent its answer turn started still ran",
+          );
+          yield* writeGrandchild("replacement-ended", finished(replacement));
+          assert.equal((yield* taskOf(runA))?.result, "A STILL WAITING");
+        }),
+    );
+
+    it.effect("keeps a reused child's delayed question off its newer task's follow-up", () =>
+      Effect.gen(function* () {
+        yield* stubLiveSessions;
+        const lead = yield* seedFinishedChild("followup-question-reused");
+        const { child, dispatchToChild, endRun, childTasks } = lead;
+        const writeGrandchild = (step: string, task: OrchestrationV2Subagent) =>
+          lead.writeTask(step, child.childThreadId, task);
+        const reusedThreadId = ThreadId.make("thread:followup-question-reused-worker");
+
+        // The worker finishes task T1 for follow-up A, which then settles.
+        const runA = yield* lead.parentSend("a");
+        const t1 = { ...lead.grandchild("t1", runA), childThreadId: reusedThreadId };
+        yield* writeGrandchild("t1-started", t1);
+        yield* writeGrandchild("t1-ended", {
+          ...t1,
+          status: "completed",
+          result: "T1 DONE",
+          completedAt: lead.now,
+        });
+        yield* endRun("a", runA, "A DONE");
+        // The same worker takes task T2 for follow-up B, whose turn is still running.
+        const runB = yield* lead.makeSteerable("b", yield* lead.parentSend("b"));
+        const t2 = { ...lead.grandchild("t2", runB), childThreadId: reusedThreadId };
+        yield* writeGrandchild("t2-started", t2);
+        const before = yield* childTasks;
+        assert.equal(before.find((task) => task.id === runA.delegatedTaskId)?.result, "A DONE");
+
+        // A blocking question the worker asked during T1 arrives late.
+        const late = yield* dispatchToChild("late", {
+          deliveryIntent: "auto",
+          dispatchMode: { type: "start_immediately" },
+          continuesDelegatedWork: { forChildThreadId: reusedThreadId, forChildTaskId: t1.id },
+        });
+        assert.notEqual(late.id, runB.id, "the late question steered into B's turn");
+        assert.isUndefined(late.delegatedTaskId);
+        yield* endRun("late", late, "ANSWERED LATE");
+        const queuedLate = yield* dispatchToChild("late-queued", {
+          continuesDelegatedWork: { forChildThreadId: reusedThreadId, forChildTaskId: t1.id },
+        });
+        assert.isUndefined(queuedLate.delegatedTaskId);
+        yield* endRun("late-queued", queuedLate, "ANSWERED AGAIN");
+        // A question its asker sent from a turn outside any follow-up joins none.
+        const independent = yield* dispatchToChild("independent", {
+          continuesDelegatedWork: { forChildThreadId: reusedThreadId, forChildTaskId: null },
+        });
+        assert.isUndefined(independent.delegatedTaskId);
+        yield* endRun("independent", independent, "ANSWERED ON ITS OWN");
+        const after = yield* childTasks;
+        assert.deepEqual(
+          after.map((task) => task.id).toSorted(),
+          before.map((task) => task.id).toSorted(),
+        );
+        assert.equal(after.find((task) => task.id === runB.delegatedTaskId)?.status, "running");
+      }),
+    );
+
+    it.effect(
+      "steers a completion wake only into a turn of the follow-up that started the work",
+      () =>
+        Effect.gen(function* () {
+          yield* stubLiveSessions;
+          const lead = yield* seedFinishedChild("followup-wake-steer");
+          const { child, dispatchToChild, endRun, childTasks } = lead;
+          const writeGrandchild = (step: string, task: OrchestrationV2Subagent) =>
+            lead.writeTask(step, child.childThreadId, task);
+          const ended = (task: OrchestrationV2Subagent, state: "claimed" | "acknowledged") => ({
+            ...task,
+            status: "completed" as const,
+            result: "DONE",
+            completedAt: lead.now,
+            completionDelivery: { state, observedByRunId: null },
+          });
+          const taskOf = (run: OrchestrationV2Run) =>
+            childTasks.pipe(
+              Effect.map((tasks) => tasks.find((task) => task.id === run.delegatedTaskId)),
+            );
+
+          // Follow-up A waits on two subagents; follow-up B is mid-turn.
+          const runA = yield* lead.parentSend("a");
+          const first = lead.grandchild("first", runA);
+          const second = lead.grandchild("second", runA);
+          yield* writeGrandchild("first-started", first);
+          yield* writeGrandchild("second-started", second);
+          yield* endRun("a", runA, "A WAITING");
+          const runB = yield* lead.makeSteerable("b", yield* lead.parentSend("b"));
+
+          // A's first subagent finishes: its wake queues behind B's turn and works for A.
+          yield* writeGrandchild("first-ended", ended(first, "claimed"));
+          const wake = yield* dispatchToChild("wake-first", {
+            delegatedCompletion: yield* lead.openCohort("wake-first", runA, 1, [first.id]),
+          });
+          assert.notEqual(wake.id, runB.id, "the wake steered into B's turn");
+          const replacement = lead.grandchild("replacement", wake);
+          yield* writeGrandchild("replacement-started", replacement);
+          yield* writeGrandchild("first-acknowledged", ended(first, "acknowledged"));
+          yield* endRun("wake-first", wake, "A REPLACED");
+          yield* endRun("b", runB, "B DONE");
+          assert.equal((yield* taskOf(runB))?.result, "B DONE");
+
+          // While A's own turn runs, the next wake A owes steers into it.
+          const continued = yield* dispatchToChild("continued", { continuesDelegatedWork: true });
+          assert.equal(continued.delegatedTaskId, runA.delegatedTaskId);
+          const runningA = yield* lead.makeSteerable("continued", continued);
+          yield* writeGrandchild("second-ended", ended(second, "claimed"));
+          const steered = yield* dispatchToChild("wake-second", {
+            delegatedCompletion: yield* lead.openCohort("wake-second", runA, 2, [second.id]),
+          });
+          assert.equal(steered.id, runningA.id);
+          yield* writeGrandchild("second-acknowledged", ended(second, "acknowledged"));
+          yield* endRun("continued", runningA, "A CONTINUED");
+          assert.equal(
+            (yield* taskOf(runA))?.status,
+            "running",
+            "A settled while the subagent its wake turn started still ran",
+          );
+          yield* writeGrandchild("replacement-ended", ended(replacement, "acknowledged"));
+          assert.equal((yield* taskOf(runA))?.result, "A CONTINUED");
+        }),
+    );
+
+    it.effect(
+      "keeps the source follow-up when Interrupt & deliver carries a steered question",
+      () =>
+        Effect.gen(function* () {
+          yield* stubLiveSessions;
+          const lead = yield* seedFinishedChild("followup-steer-restart");
+          const { child, dispatchToChild, endRun, childTasks } = lead;
+          const orchestrator = yield* Orchestrator.OrchestratorV2;
+          const writeGrandchild = (step: string, task: OrchestrationV2Subagent) =>
+            lead.writeTask(step, child.childThreadId, task);
+          const finished = (task: OrchestrationV2Subagent) => ({
+            ...task,
+            status: "completed" as const,
+            result: "DONE",
+            completedAt: lead.now,
+          });
+          const taskOf = (run: OrchestrationV2Run) =>
+            childTasks.pipe(
+              Effect.map((tasks) => tasks.find((task) => task.id === run.delegatedTaskId)),
+            );
+
+          // Follow-up A has a live steerable turn and an active grandchild; A's grandchild asks.
+          const runA = yield* lead.makeSteerable("a", yield* lead.parentSend("a"));
+          const ga = lead.grandchild("ga", runA);
+          yield* writeGrandchild("ga-started", ga);
+          const steered = yield* dispatchToChild("question", {
+            deliveryIntent: "auto",
+            dispatchMode: { type: "start_immediately" },
+            continuesDelegatedWork: {
+              forChildThreadId: ga.childThreadId!,
+              forChildTaskId: ga.id,
+            },
+          });
+          assert.equal(steered.id, runA.id);
+
+          // Mark the steer as unread (as providers that report steer delivery do) before Interrupt & deliver.
+          const messageId = MessageId.make("message:followup-steer-restart-question");
+          const eventSink = yield* EventSink.EventSinkV2;
+          const beforeRestart = yield* orchestrator.getThreadProjection(child.childThreadId);
+          const steerItem = beforeRestart.turnItems.find(
+            (item) => item.type === "user_message" && item.messageId === messageId,
+          );
+          assert.isDefined(steerItem);
+          yield* eventSink.write({
+            commandId: reconcileCommandId("followup-steer-restart-unread"),
+            events: [
+              {
+                id: EventId.make("event:followup-steer-restart-unread"),
+                type: "turn-item.updated",
+                threadId: child.childThreadId,
+                runId: runA.id,
+                ...(steerItem.nodeId === null ? {} : { nodeId: steerItem.nodeId }),
+                driver: ga.driver,
+                providerInstanceId: runA.providerInstanceId,
+                occurredAt: lead.now,
+                payload: { ...steerItem, status: "pending", completedAt: null },
+              },
+            ],
+          });
+
+          // Interrupt & deliver moves the unread steered question to a replacement queued run.
+          yield* orchestrator.dispatch({
+            type: "steer-message.restart",
+            commandId: CommandId.make("command:followup-steer-restart-deliver"),
+            threadId: child.childThreadId,
+            messageId,
+          });
+          const afterRestart = yield* orchestrator.getThreadProjection(child.childThreadId);
+          const carried = afterRestart.runs.find(
+            (run) => run.status === "queued" && run.userMessageId === messageId,
+          );
+          assert.isDefined(carried);
+          assert.equal(
+            carried.delegatedTaskId,
+            runA.delegatedTaskId,
+            "the carried replacement run lost follow-up A's delegatedTaskId",
+          );
+
+          // A replacement grandchild started during the carried turn still holds follow-up A open.
+          const replacement = lead.grandchild("replacement", carried);
+          yield* writeGrandchild("replacement-started", replacement);
+          yield* endRun("a", runA, "A INTERRUPTED");
+          yield* endRun("question", carried, "A CARRIED ANSWER");
+          yield* writeGrandchild("ga-ended", finished(ga));
+          assert.equal(
+            (yield* taskOf(runA))?.status,
+            "running",
+            "A settled while the replacement started by the carried turn still ran",
+          );
+          yield* writeGrandchild("replacement-ended", finished(replacement));
+          assert.equal((yield* taskOf(runA))?.result, "A CARRIED ANSWER");
+        }),
+    );
+
+    it.effect(
+      "keeps a delegated_task question notice from an independent run off unrelated follow-ups",
+      () =>
+        Effect.gen(function* () {
+          yield* stubLiveSessions;
+          const lead = yield* seedFinishedChild("followup-notice-independent");
+          const { child, dispatchToChild, endRun, childTasks } = lead;
+          const writeGrandchild = (step: string, task: OrchestrationV2Subagent) =>
+            lead.writeTask(step, child.childThreadId, task);
+
+          // An independent turn spawns a child; meanwhile follow-up B is live.
+          const independent = yield* dispatchToChild("indep", {
+            continuesDelegatedWork: {
+              forChildThreadId: ThreadId.make("thread:followup-notice-independent-unrelated"),
+              forChildTaskId: null,
+            },
+          });
+          assert.isUndefined(independent.delegatedTaskId);
+          const indepChild = lead.grandchild("indep-child", independent);
+          yield* writeGrandchild("indep-child-started", indepChild);
+          yield* endRun("indep", independent, "INDEP WAITING");
+          const runB = yield* lead.makeSteerable("b", yield* lead.parentSend("b"));
+          const before = yield* childTasks;
+
+          // Provider question notice for the independent child neither steers into B nor attaches to B.
+          const noticeRun = yield* dispatchToChild("notice", {
+            notification: {
+              source: {
+                kind: "delegated_task",
+                taskIds: [indepChild.id],
+                childThreadId: indepChild.childThreadId!,
+              },
+              outcome: "completed",
+              summary: 'Delegated task "indep-child" has a question',
+            },
+          });
+          assert.notEqual(noticeRun.id, runB.id, "independent notice steered into B's turn");
+          assert.isUndefined(
+            noticeRun.delegatedTaskId,
+            "independent notice attached to unrelated follow-up B",
+          );
+          const after = yield* childTasks;
+          assert.deepEqual(
+            after.map((task) => task.id).toSorted(),
+            before.map((task) => task.id).toSorted(),
+          );
+        }),
+    );
+
+    it.effect(
+      "recognizes a resumed follow-up from its bound run while its parent task row still reads idle",
+      () =>
+        Effect.gen(function* () {
+          const lead = yield* seedFinishedChild("followup-resumed-idle-lag");
+          const { child, dispatchToChild, endRun, childTasks } = lead;
+          const writeGrandchild = (step: string, task: OrchestrationV2Subagent) =>
+            lead.writeTask(step, child.childThreadId, task);
+
+          const runA = yield* lead.parentSend("a");
+          const ga = lead.grandchild("ga", runA);
+          yield* writeGrandchild("ga-started", ga);
+          yield* endRun("a", runA, "A WAITING");
+          const taskA = (yield* childTasks).find((task) => task.id === runA.delegatedTaskId)!;
+          // Simulate both parent and worker task rows lagging at idle right after queue resume.
+          yield* lead.writeTask("a-lag-idle", lead.parentThreadId, {
+            ...taskA,
+            status: "idle",
+            updatedAt: lead.now,
+          });
+          yield* writeGrandchild("ga-lag-idle", { ...ga, status: "idle", updatedAt: lead.now });
+
+          const question = yield* dispatchToChild("question", {
+            continuesDelegatedWork: {
+              forChildThreadId: ga.childThreadId!,
+              forChildTaskId: ga.id,
+            },
+          });
+          assert.equal(
+            question.delegatedTaskId,
+            runA.delegatedTaskId,
+            "resumed follow-up was skipped because its parent row still read idle",
+          );
+        }),
+    );
+
+    it.effect("opens a new follow-up instead of reusing one Stop cancelled", () =>
+      Effect.gen(function* () {
+        const lead = yield* seedFinishedChild("followup-stopped-reuse");
+        const runA = yield* lead.parentSend("a");
+        const stopped = (yield* lead.childTasks).find((task) => task.id === runA.delegatedTaskId)!;
+        // The row Stop writes for a follow-up with no bound run: cancelled, without a result.
+        yield* lead.writeTask("a-stopped", lead.parentThreadId, {
+          ...stopped,
+          status: "cancelled",
+          completedAt: lead.now,
+          updatedAt: lead.now,
+          completionDelivery: { state: "disposed", observedByRunId: null },
+        });
+        const cancelled = (yield* lead.childTasks).find((task) => task.id === stopped.id);
+        assert.equal(cancelled?.status, "cancelled");
+        assert.isNull(cancelled?.result ?? null);
+        assert.isUndefined(cancelled?.cancelledRunId);
+
+        const resumed = yield* lead.dispatchToChild("resumed", { continuesDelegatedWork: true });
+        assert.isDefined(resumed.delegatedTaskId);
+        assert.notEqual(resumed.delegatedTaskId, stopped.id);
       }),
     );
 

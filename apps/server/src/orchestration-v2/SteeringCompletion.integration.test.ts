@@ -1735,6 +1735,61 @@ it.effect.each(declinedSteerTimings)(
     }),
 );
 
+it.effect("keeps the delegated work a declined steer continues on its queued fallback", () =>
+  Effect.gen(function* () {
+    const { started, layer, startFirstTurn } = yield* nextTurnSelectionHarness(
+      "steering-declined-delegated-work",
+      false,
+      true,
+      Effect.void,
+      true,
+      undefined,
+      (turn) =>
+        Effect.fail(
+          new ProviderAdapter.ProviderAdapterSteerDeclinedError({
+            driver,
+            providerThreadId: turn.providerThread.id,
+            providerTurnId: turn.providerTurnId,
+          }),
+        ),
+    );
+    yield* Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const threadId = yield* startFirstTurn;
+      const first = started[0]!;
+      const messageId = MessageId.make("message:declined-delegated-work");
+      const asker = {
+        forChildThreadId: ThreadId.make("thread:declined-delegated-work-asker"),
+        forChildTaskId: NodeId.make("node:declined-delegated-work-task"),
+      };
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make("steer-delegated-work"),
+        threadId,
+        messageId,
+        text: "Answer for my child",
+        attachments: [],
+        dispatchMode: { type: "steer_active", targetRunId: first.runId },
+        continuesDelegatedWork: asker,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* worker.drain();
+      const pending = yield* orchestrator.getThreadProjection(threadId);
+      const queued = pending.runs.find(
+        (run) => run.userMessageId === messageId && run.id !== first.runId,
+      );
+      assert.equal(queued?.status, "queued");
+      assert.deepEqual(
+        pending.messages.find((message) => message.id === messageId)?.continuesDelegatedWork,
+        asker,
+        "the queued fallback dropped the delegated work it continues",
+      );
+    }).pipe(Effect.provide(layer));
+  }),
+);
+
 // regression: #41509 a declined steer of a delegated completion wake must still queue the wake
 it.effect("queues a delegated completion wake whose steer the provider declined", () =>
   Effect.gen(function* () {

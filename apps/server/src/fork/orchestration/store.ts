@@ -1099,6 +1099,14 @@ export const MIGRATIONS: ReadonlyArray<readonly [number, ReadonlyArray<string>]>
     ],
   ],
   [24, PLAN_SCALE_V24_MIGRATION],
+  // The asker's task and run when it asked, so a delayed answer joins that task's work, not a later one.
+  [
+    25,
+    [
+      `ALTER TABLE fork_orch_questions ADD COLUMN asker_task_id TEXT`,
+      `ALTER TABLE fork_orch_questions ADD COLUMN asker_run_id TEXT`,
+    ],
+  ],
 ];
 
 export const KNOWN_VERSION = MIGRATIONS.at(-1)![0];

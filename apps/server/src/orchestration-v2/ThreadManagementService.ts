@@ -170,8 +170,11 @@ export interface ThreadManagementSendInput {
   readonly freshContext?: boolean;
   /** Ask the run for a result as data matching this JSON Schema; it is queued, never steered. */
   readonly outputSchema?: Readonly<Record<string, Schema.Json>>;
-  /** The message resumes work this thread owes a parent; a subagent child gets a parent-tracked follow-up. */
-  readonly continuesDelegatedWork?: true;
+  /** The message resumes work this thread owes a parent; `forChildThreadId` only joins the open follow-up that child works for. */
+  readonly continuesDelegatedWork?: Extract<
+    OrchestrationV2Command,
+    { readonly type: "message.dispatch" }
+  >["continuesDelegatedWork"];
   readonly createdBy: OrchestrationV2Actor;
   readonly creationSource: OrchestrationV2CreationSource;
 }
@@ -984,7 +987,9 @@ const make = Effect.gen(function* () {
       dispatchMode,
       ...(mode === "auto" ? { deliveryIntent: "auto" } : {}),
       ...(mode === "queue" ? { explicitQueue: true as const } : {}),
-      ...(input.continuesDelegatedWork ? { continuesDelegatedWork: true as const } : {}),
+      ...(input.continuesDelegatedWork === undefined
+        ? {}
+        : { continuesDelegatedWork: input.continuesDelegatedWork }),
       createdBy: input.createdBy,
       creationSource: input.creationSource,
     });

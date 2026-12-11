@@ -13,6 +13,7 @@ import * as DateTime from "effect/DateTime";
 import {
   cancelledRosterTaskWork,
   cancelledTurnItemWork,
+  delegatedTaskHeld,
   isAwaitedWork,
   isRestartNoteContinuation,
   pendingRestartCancelledBackgroundWork,
@@ -366,4 +367,14 @@ it("reads each attempt once when looking for stopped delegated tasks", () => {
     compactionMessageIds: new Set(),
   });
   assert.isAtMost(runIdReads, attempts.length);
+});
+
+it("treats a follow-up as held only while every run of it waits held or never started", () => {
+  const held = run(2, codexThread, { status: "queued", queueHeld: true });
+  const unstarted = run(3, codexThread, { status: "cancelled", startedAt: null });
+  assert.isTrue(delegatedTaskHeld([held]));
+  assert.isTrue(delegatedTaskHeld([held, unstarted]));
+  assert.isFalse(delegatedTaskHeld([]));
+  assert.isFalse(delegatedTaskHeld([run(1, codexThread, { status: "queued" })]));
+  assert.isFalse(delegatedTaskHeld([held, run(4, codexThread, { status: "running" })]));
 });

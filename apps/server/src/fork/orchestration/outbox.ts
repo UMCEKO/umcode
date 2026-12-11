@@ -1,4 +1,4 @@
-import { CommandId, MessageId, ThreadId } from "@t3tools/contracts";
+import { CommandId, MessageId, NodeId, ThreadId } from "@t3tools/contracts";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -45,10 +45,10 @@ type Delivered = Exit.Exit<OutboxRow | null, OrchStoreError>;
 
 interface Delivery {
   readonly mode: "auto" | "queue";
-  readonly continuesDelegatedWork: boolean;
+  readonly continuesDelegatedWork: boolean | "for_asker";
 }
 
-const auto = (continuesDelegatedWork: boolean): Delivery => ({
+const auto = (continuesDelegatedWork: Delivery["continuesDelegatedWork"]): Delivery => ({
   mode: "auto",
   continuesDelegatedWork,
 });
@@ -61,7 +61,8 @@ const queue = (continuesDelegatedWork: boolean): Delivery => ({
 export const DELIVERY: Record<OutboxKind, (row: OutboxRow) => Delivery> = {
   // An escalated or retargeted note only reports a question that is still open.
   question_answer: (row) => auto(row.title !== "escalated" && row.title !== "retargeted"),
-  parent_question: () => auto(true),
+  // Answering joins the open follow-up the asker works for, but never opens a task on the grandparent.
+  parent_question: () => auto("for_asker"),
   unpark: () => queue(true),
   plan_decision: () => queue(true),
   failover: () => queue(true),
@@ -204,7 +205,21 @@ const sendOnce = Effect.fn("OrchOutbox.sendOnce")(function* (row: OutboxRow) {
         mode: delivery.mode,
         createdBy: row.createdBy,
         creationSource: "server",
-        ...(delivery.continuesDelegatedWork ? { continuesDelegatedWork: true as const } : {}),
+        ...(delivery.continuesDelegatedWork === true
+          ? { continuesDelegatedWork: true as const }
+          : delivery.continuesDelegatedWork === "for_asker" && question !== null
+            ? {
+                continuesDelegatedWork: {
+                  forChildThreadId: ThreadId.make(question.askerThreadId),
+                  // A known asking run with no task asked outside any follow-up; no run is a pre-v25 row.
+                  ...(question.askerTaskId !== null
+                    ? { forChildTaskId: NodeId.make(question.askerTaskId) }
+                    : question.askerRunId !== null
+                      ? { forChildTaskId: null }
+                      : {}),
+                },
+              }
+            : {}),
       })
       .pipe(Effect.result);
     if (sent._tag === "Success") {

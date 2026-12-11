@@ -7,6 +7,7 @@ import { TestClock } from "effect/testing";
 
 import { lowerBarrier, raiseBarrier } from "./admission.ts";
 import { queued } from "./bubbleQueue.ts";
+import { deliver } from "./outbox.ts";
 import { member, Phase3World } from "./phase3.testkit.ts";
 import {
   answerQuestion,
@@ -170,6 +171,8 @@ it.effect("caps open questions per asker and per root", () => {
         questionId: id,
         rootThreadId: ROOT,
         askerThreadId: asker,
+        askerTaskId: null,
+        askerRunId: null,
         askerDepth: 3,
         targetThreadId: ROOT,
         question: `text ${id}`,
@@ -502,6 +505,8 @@ it.effect("caps escalations per asker and per root", () => {
         questionId: id,
         rootThreadId: ROOT,
         askerThreadId: asker,
+        askerTaskId: null,
+        askerRunId: null,
         askerDepth: 3,
         targetThreadId: target,
         question: `text ${id}`,
@@ -678,7 +683,9 @@ type SentNote = {
   readonly mode: string;
   readonly createdBy: string;
   readonly creationSource: string;
-  readonly continuesDelegatedWork?: true;
+  readonly continuesDelegatedWork?:
+    | true
+    | { readonly forChildThreadId: string; readonly forChildTaskId?: string | null };
 };
 
 const captureSends = (world: Phase3World) => {
@@ -724,7 +731,12 @@ it.effect("sends question notes as server notes that continue work only when owe
 
     const base = { mode: "auto", createdBy: "agent", creationSource: "server" };
     const asked = noteOf(`${PREFIX}parent-question:${encodeURIComponent(atMid!.questionId)}`);
-    expect(asked).toMatchObject({ ...base, continuesDelegatedWork: true });
+    expect(atMid!.askerTaskId).toBe(`task-${L3}`);
+    expect(atLead!.askerTaskId).toBe(`task-${L2}`);
+    expect(asked).toMatchObject({
+      ...base,
+      continuesDelegatedWork: { forChildThreadId: L3, forChildTaskId: `task-${L3}` },
+    });
     const answers = notesOf(`${PREFIX}question-answer:`);
     expect(answers).toHaveLength(2);
     for (const answered of answers) {
@@ -735,6 +747,93 @@ it.effect("sends question notes as server notes that continue work only when owe
     );
     expect(escalated).toMatchObject(base);
     expect("continuesDelegatedWork" in escalated).toBe(false);
+  }).pipe(provide(world));
+});
+
+it.effect("records the task the asking turn works for, not a reused child's older task", () => {
+  const world = worldOf();
+  const { noteOf } = captureSends(world);
+  return Effect.gen(function* () {
+    resetWaitersForTests();
+    yield* member(L1, ROOT, ROOT);
+    yield* member(L2, L1, ROOT);
+    yield* member(L3, L2, ROOT, { taskId: "task-old" });
+    world.run(L3, { id: "run:L3-new", ordinal: 2, status: "running", delegatedTaskId: "task-new" });
+    world.run(L2, {
+      id: "run:L2-new",
+      ordinal: 4,
+      status: "running",
+      delegatedTaskId: "task-L2-new",
+    });
+    yield* Effect.forkChild(ask(L3, "Which way?"));
+    yield* settle;
+    const [atMid] = yield* openFor(L2);
+    expect(atMid).toMatchObject({ askerTaskId: "task-new", askerRunId: "run:L3-new" });
+    const asked = noteOf(`${PREFIX}parent-question:${encodeURIComponent(atMid!.questionId)}`);
+    expect(asked.continuesDelegatedWork).toEqual({
+      forChildThreadId: L3,
+      forChildTaskId: "task-new",
+    });
+    yield* escalateQuestion(caller(L2), {
+      action: "escalate",
+      questionId: atMid!.questionId,
+    } as never);
+    const [atLead] = yield* openFor(L1);
+    expect(atLead).toMatchObject({
+      askerThreadId: L2,
+      askerTaskId: "task-L2-new",
+      askerRunId: "run:L2-new",
+    });
+  }).pipe(provide(world));
+});
+
+it.effect("records a question asked outside any follow-up as independent", () => {
+  const world = worldOf();
+  const { noteOf } = captureSends(world);
+  return Effect.gen(function* () {
+    yield* chain;
+    world.thread(L3, {
+      forkedFrom: { type: "node", nodeId: "orig-L3" },
+      lineage: { rootThreadId: ROOT, parentThreadId: L2, relationshipToParent: "subagent" },
+    } as never);
+    world.task(L2, { id: "orig-L3", childThreadId: L3, status: "completed", result: "done" });
+    world.run(L3, { id: "run:L3-free", ordinal: 3, status: "running" });
+    yield* Effect.forkChild(ask(L3, "Anything else?"));
+    yield* settle;
+    const [atMid] = yield* openFor(L2);
+    expect(atMid).toMatchObject({ askerTaskId: null, askerRunId: "run:L3-free" });
+    const asked = noteOf(`${PREFIX}parent-question:${encodeURIComponent(atMid!.questionId)}`);
+    expect(asked.continuesDelegatedWork).toEqual({ forChildThreadId: L3, forChildTaskId: null });
+  }).pipe(provide(world));
+});
+
+it.effect("sends a question saved without its asker's task with only the asker thread", () => {
+  const world = worldOf();
+  const { noteOf } = captureSends(world);
+  return Effect.gen(function* () {
+    yield* chain;
+    const store = yield* OrchStore;
+    const outcome = yield* store.questions.ask({
+      questionId: "q-legacy",
+      rootThreadId: ROOT,
+      askerThreadId: L3,
+      askerTaskId: null,
+      askerRunId: null,
+      askerDepth: 3,
+      targetThreadId: L2,
+      question: "Saved before v25?",
+      context: null,
+      options: [],
+      blocking: false,
+      requestNamespace: `provider:${L3}`,
+      clientRequestId: undefined,
+      noteText: "note",
+    });
+    expect(outcome._tag).toBe("Created");
+    if (outcome._tag !== "Created") return;
+    yield* deliver(outcome.outbox);
+    const note = noteOf(`${PREFIX}parent-question:q-legacy`);
+    expect(note.continuesDelegatedWork).toEqual({ forChildThreadId: L3 });
   }).pipe(provide(world));
 });
 

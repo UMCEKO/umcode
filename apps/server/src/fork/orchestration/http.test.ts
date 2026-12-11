@@ -1803,6 +1803,8 @@ it.live(
           questionId: "q-http",
           rootThreadId: ROOT,
           askerThreadId: "thread-kid",
+          askerTaskId: null,
+          askerRunId: null,
           askerDepth: 1,
           targetThreadId: ROOT,
           question: long,

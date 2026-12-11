@@ -1602,6 +1602,17 @@ export const OrchestrationV2Notification = Schema.Struct({
 });
 export type OrchestrationV2Notification = typeof OrchestrationV2Notification.Type;
 
+/** Work owed to a parent; a child's question names its asker's task (null: outside any follow-up). */
+export const OrchestrationV2ContinuesDelegatedWork = Schema.Union([
+  Schema.Literal(true),
+  Schema.Struct({
+    forChildThreadId: ThreadId,
+    forChildTaskId: Schema.optional(Schema.NullOr(NodeId)),
+  }),
+]);
+export type OrchestrationV2ContinuesDelegatedWork =
+  typeof OrchestrationV2ContinuesDelegatedWork.Type;
+
 /** Why T3 Code compacted a thread on its own, on the `/compact` it sent. */
 export const OrchestrationV2IdleCompaction = Schema.Literals(["beforeCacheExpires", "onReturn"]);
 export type OrchestrationV2IdleCompaction = typeof OrchestrationV2IdleCompaction.Type;
@@ -1615,6 +1626,7 @@ export const OrchestrationV2ConversationMessage = Schema.Struct({
   senderThreadId: Schema.optional(ThreadId),
   linkedSender: Schema.optional(OrchestrationV2LinkedSender),
   idleCompaction: Schema.optional(OrchestrationV2IdleCompaction),
+  continuesDelegatedWork: Schema.optional(OrchestrationV2ContinuesDelegatedWork),
   /**
    * The message is the script a provider-native workflow run executes, not prose. Clients show
    * the workflow's opening instead and keep the script behind a disclosure.
@@ -3785,8 +3797,7 @@ export const OrchestrationV2Command = Schema.Union([
     usageLimitRecoveryRequestId: Schema.optional(CommandId),
     deliveryIntent: Schema.optional(Schema.Literals(["auto", "steer", "restart"])),
     explicitQueue: Schema.optional(Schema.Literal(true)),
-    /** The message resumes work its thread owes a parent; a subagent child gets a parent-tracked follow-up. */
-    continuesDelegatedWork: Schema.optional(Schema.Literal(true)),
+    continuesDelegatedWork: Schema.optional(OrchestrationV2ContinuesDelegatedWork),
     delegatedCompletion: Schema.optional(
       Schema.Struct({
         parentRunId: RunId,
