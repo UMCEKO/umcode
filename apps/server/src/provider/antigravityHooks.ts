@@ -11,7 +11,21 @@ export const ANTIGRAVITY_NO_SUBAGENTS_MATCHER =
   "invoke_subagent|define_subagent|manage_subagents|swarm";
 const DENY_SCRIPT_RELATIVE = ["umcode", "deny-subagents.sh"] as const;
 
-const ANTIGRAVITY_DENY_SUBAGENTS_SCRIPT = `#!/bin/sh\nprintf '{"decision":"deny","reason":"Native subagents are disabled in Umcode; use T3 delegate_task or t3_orch_delegate instead."}\\n'\n`;
+/** The one native subagent allowed: agy's built-in image generation has no T3 equivalent. */
+export const ANTIGRAVITY_ALLOWED_SUBAGENT = "image-generator";
+
+// agy sends one JSON object on stdin, with the call under toolCall: {name, args: {TypeName, ...}}.
+// Dropping escapes first leaves only structural quotes, so text inside string values (the user's
+// prompt is in lastUserInput) cannot pose as a key. A repeated key yields two lines and is denied.
+const ANTIGRAVITY_DENY_SUBAGENTS_SCRIPT = String.raw`#!/bin/sh
+structure=$(cat | sed 's/\\.//g')
+member() { printf '%s' "$structure" | grep -oE "\"$1\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" | sed 's/.*"\([^"]*\)"$/\1/'; }
+if [ "$(member name)" = "invoke_subagent" ] && [ "$(member TypeName)" = "${ANTIGRAVITY_ALLOWED_SUBAGENT}" ]; then
+  printf '{"decision":"allow"}\n'
+else
+  printf '{"decision":"deny","reason":"Native subagents are disabled in Umcode; use T3 delegate_task or t3_orch_delegate instead."}\n'
+fi
+`;
 
 const HooksFile = Schema.fromJsonString(Schema.Record(Schema.String, Schema.Unknown));
 const decodeHooksFile = Schema.decodeUnknownOption(HooksFile);

@@ -12,6 +12,7 @@ import * as PlatformError from "effect/PlatformError";
 import { assert } from "vite-plus/test";
 
 import {
+  ANTIGRAVITY_ALLOWED_SUBAGENT,
   ANTIGRAVITY_NO_SUBAGENTS_HOOK,
   ANTIGRAVITY_NO_SUBAGENTS_MATCHER,
   installAntigravityNoSubagentsHook,
@@ -144,6 +145,70 @@ it.layer(NodeServices.layer)("Antigravity no-subagents hook", (it) => {
       assert.include(decision.reason, "t3_orch_delegate");
       const direct = NodeChildProcess.execFileSync(scriptPath, { input: stdin, encoding: "utf8" });
       assert.equal(direct, stdout);
+    }).pipe(Effect.scoped),
+  );
+
+  // Shape captured from agy 1.5.25 running gemini-4-neon's image request.
+  const imageGeneratorCall = {
+    artifactDirectoryPath: "/profile/antigravity-acp/brain/5dfd3441",
+    conversationId: "5dfd3441-1162-439e-a123-f8e291e0b894",
+    cwd: "/work",
+    hookEventName: "PreToolUse",
+    lastUserInput: "Use the image-generator subagent to draw a red apple.",
+    modelName: "gemini-4-neon-high",
+    rootConversationId: "5dfd3441-1162-439e-a123-f8e291e0b894",
+    stepIdx: 2,
+    toolCall: {
+      args: {
+        Prompt: "A red apple on white.",
+        Role: "Image Generator",
+        TypeName: "image-generator",
+      },
+      id: "call_553901426659844496",
+      name: "invoke_subagent",
+    },
+    transcriptPath: "/profile/antigravity-acp/brain/5dfd3441/transcript_full.jsonl",
+    workspacePaths: ["/work"],
+  };
+
+  const decide = Effect.fn(function* (stdin: string) {
+    const { profile, scriptPath } = yield* makeProfile();
+    yield* installAntigravityNoSubagentsHook(profile);
+    const stdout = NodeChildProcess.execFileSync("sh", [scriptPath], {
+      input: stdin,
+      encoding: "utf8",
+    });
+    const decision: { decision: string } = JSON.parse(stdout);
+    return decision.decision;
+  });
+
+  it.effect("allows only invoke_subagent of image-generator", () =>
+    Effect.gen(function* () {
+      assert.equal(ANTIGRAVITY_ALLOWED_SUBAGENT, "image-generator");
+      assert.equal(yield* decide(JSON.stringify(imageGeneratorCall)), "allow");
+      assert.equal(yield* decide(JSON.stringify(imageGeneratorCall, null, 2)), "allow");
+      const call = (name: string, typeName: string) =>
+        JSON.stringify({
+          ...imageGeneratorCall,
+          toolCall: { ...imageGeneratorCall.toolCall, name, args: { TypeName: typeName } },
+        });
+      assert.equal(yield* decide(call("invoke_subagent", "general")), "deny");
+      assert.equal(yield* decide(call("invoke_subagent", "image-generator-2")), "deny");
+      assert.equal(yield* decide(call("define_subagent", "image-generator")), "deny");
+      assert.equal(yield* decide(call("swarm", "image-generator")), "deny");
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect("denies when only string contents or a repeated key name image-generator", () =>
+    Effect.gen(function* () {
+      const spoofed = JSON.stringify({
+        lastUserInput: `"name":"invoke_subagent" "TypeName":"image-generator"`,
+        toolCall: { args: { TypeName: "general" }, name: "invoke_subagent" },
+      });
+      assert.equal(yield* decide(spoofed), "deny");
+      const repeated = `{"toolCall":{"args":{"TypeName":"image-generator","TypeName":"general"},"name":"invoke_subagent"}}`;
+      assert.equal(yield* decide(repeated), "deny");
+      assert.equal(yield* decide(""), "deny");
     }).pipe(Effect.scoped),
   );
 });
