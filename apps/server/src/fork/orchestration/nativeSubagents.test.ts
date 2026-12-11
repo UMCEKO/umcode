@@ -10,6 +10,7 @@ import * as Path from "effect/Path";
 import { handleStoredEvent } from "./membership.ts";
 import { putRoot } from "./membershipCache.ts";
 import { resetNativeSubagentGuard } from "./nativeSubagents.ts";
+import { V21_TO_V20_STATEMENTS } from "./planV9.testkit.ts";
 import {
   KNOWN_VERSION,
   layerFile,
@@ -215,6 +216,7 @@ it.effect("migrates a v19 file to accept native_subagent notes and keeps its row
     }).pipe(Effect.provide(layerFile(filename)));
     const before = new NodeSqlite.DatabaseSync(filename);
     try {
+      for (const statement of V21_TO_V20_STATEMENTS) before.exec(statement);
       for (const statement of NATIVE_SUBAGENT_MIGRATION) {
         before.exec(
           statement

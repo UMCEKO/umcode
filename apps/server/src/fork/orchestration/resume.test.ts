@@ -592,7 +592,10 @@ it.effect("keeps the row on the oldest active task while a queued sibling waits"
 
       setTask(fake, ROOT, "task-lead", "lead", "interrupted");
       yield* handleStoredEvent(sub(2, ROOT, "task-lead", "lead", "interrupted"));
-      expect((yield* store.getMember("lead"))?.endedAt).not.toBeNull();
+      expect(yield* store.getMember("lead")).toMatchObject({
+        taskId: "task-lead-f2",
+        endedAt: null,
+      });
       yield* handleStoredEvent(sub(3, ROOT, "task-lead-f2", "lead", "idle"));
       expect(yield* store.getMember("lead")).toMatchObject({
         taskId: "task-lead-f2",

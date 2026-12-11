@@ -1305,7 +1305,7 @@ it.live(
         const leadProxy = yield* mcpSession(httpClient, leadMcpToken, "deferred-proxy");
 
         expect(yield* leadSession.tools).toContain("t3_orch_plan");
-        expect(yield* deepSession.tools).not.toContain("t3_orch_plan");
+        expect(yield* deepSession.tools).toContain("t3_orch_plan");
         expect(yield* outsiderSession.tools).not.toContain("t3_orch_plan");
 
         const searched = yield* leadDeferred.call("tool_search", { query: "orchestration plan" });
@@ -1322,7 +1322,16 @@ it.live(
         });
 
         const deepRead = yield* deepSession.call("t3_orch_plan", { action: "plan_tree" });
-        expect(JSON.stringify(deepRead)).toContain("not found");
+        expect(deepRead.result.structuredContent).toMatchObject({
+          action: "plan_tree",
+          planId: null,
+        });
+        const deepWrite = yield* deepSession.call("t3_orch_plan", {
+          action: "plan_init",
+          title: "Not allowed",
+          nodes: [{ id: "n1", kind: "lane", title: "Lane 1", dependsOn: [] }],
+        });
+        expect(deepWrite.error !== undefined || deepWrite.result?.isError === true).toBe(true);
 
         const outsiderCall = yield* outsiderSession.call("t3_orch_plan", { action: "plan_tree" });
         expect(outsiderCall.error !== undefined || outsiderCall.result?.isError === true).toBe(
@@ -1693,20 +1702,23 @@ it.live("scopes MCP tools to the caller's role through list, call, proxy and sea
         Layer.build,
       );
       const httpClient = yield* HttpClient.HttpClient;
-      const DELEGATING = ["delegate_task", "t3_orch_plan", "t3_workflow_script"];
+      const DELEGATING = ["delegate_task", "t3_workflow_script"];
 
       const root = yield* (yield* mcpSession(httpClient, "lead")).tools;
-      for (const tool of DELEGATING) expect(root, `root lists ${tool}`).toContain(tool);
+      for (const tool of [...DELEGATING, "t3_orch_plan"])
+        expect(root, `root lists ${tool}`).toContain(tool);
       expect(root).not.toContain("t3_thread_wait");
       expect(root).not.toContain("t3_fronts");
 
       const mid = yield* (yield* mcpSession(httpClient, "mid")).tools;
-      for (const tool of DELEGATING) expect(mid, `lead lists ${tool}`).toContain(tool);
+      for (const tool of [...DELEGATING, "t3_orch_plan"])
+        expect(mid, `lead lists ${tool}`).toContain(tool);
       expect(mid).not.toContain("t3_thread_wait");
 
       for (const token of ["worker", "plain"]) {
         const tools = yield* (yield* mcpSession(httpClient, token)).tools;
         for (const tool of DELEGATING) expect(tools, `${token} lists ${tool}`).not.toContain(tool);
+        expect(tools).toContain("t3_orch_plan");
         expect(tools).toContain("t3_todos");
         expect(tools).not.toContain("t3_orch_tree");
         expect(tools).not.toContain("t3_thread_wait");

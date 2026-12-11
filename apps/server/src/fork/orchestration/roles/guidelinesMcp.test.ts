@@ -238,7 +238,7 @@ const SEEDED_REVISION: Readonly<Record<string, number>> = {
   lead: 4,
   speccer: 4,
   reviewer: 2,
-  "fanout-orchestrator": 2,
+  "fanout-orchestrator": 3,
 };
 
 describe("t3_orch_guidelines list", () => {

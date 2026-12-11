@@ -546,7 +546,8 @@ describe("plan review wire bounds", () => {
     expect(ok({ action: "plan_full", cursor: "pf1:plan_a:1:0", limit: 100 })).toBe(true);
     expect(ok({ action: "plan_full", limit: 0 })).toBe(false);
     expect(ok({ action: "plan_full", limit: 101 })).toBe(false);
-    expect(ok({ action: "plan_full", cursor: "c".repeat(121) })).toBe(false);
+    expect(ok({ action: "plan_full", cursor: "c".repeat(200) })).toBe(true);
+    expect(ok({ action: "plan_full", cursor: "c".repeat(201) })).toBe(false);
     expect(ok({ action: "plan_approve", reviewRevision: 1, reviewGeneration: 1 })).toBe(true);
   });
 });
