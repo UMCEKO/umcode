@@ -7,6 +7,7 @@ import { page } from "vite-plus/test/browser";
 import { act, render } from "../../../test/render";
 import { SidebarProvider } from "~/components/ui/sidebar";
 import { installFakeForkStream } from "../orchestration/opsFakeStream";
+import { opsStoreFor } from "../orchestration/opsStore";
 import { OrchestratorWorkspace } from "../orchestration/OrchestratorWorkspace";
 
 let sequence = 0;
@@ -288,16 +289,27 @@ describe("Todos tab (fronts)", () => {
     await page.viewport(1440, 900);
     let commits = 0;
     await using _screen = await render(
-      <Profiler id="fronts" onRender={() => commits++}>
-        {dock()}
-      </Profiler>,
+      <>
+        <style>{`[data-umcode-orch-workspace="root"], [data-umcode-orch-workspace="root"] > div, [data-umcode-orch-workspace="root"] > div > div { height: 800px; }`}</style>
+        <Profiler id="fronts" onRender={() => commits++}>
+          {dock()}
+        </Profiler>
+      </>,
     );
     await selectTab(/^Todos/);
     await expect.element(page.getByText("Title a")).toBeVisible();
+    await expect
+      .poll(() => {
+        const state = opsStoreFor(ref.environmentId).getState();
+        return state.bound.has(ref.threadId) && state.fronts.get(ref.threadId) === 1;
+      })
+      .toBe(true);
+    await act(async () => {});
     const before = commits;
     await act(async () => stub.push(1));
     await act(async () => stub.push(1));
     expect(commits).toBe(before);
+    expect(stub.listCalls).toBe(1);
   });
 
   describe("mod+shift+y", () => {

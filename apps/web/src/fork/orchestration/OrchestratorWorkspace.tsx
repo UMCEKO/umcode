@@ -200,7 +200,12 @@ export function OrchestratorWorkspace({
 
   const attachBody = useStableCallback((node: HTMLDivElement | null) => {
     if (node === null) return undefined;
-    const measure = () => setSize({ width: node.clientWidth, height: node.clientHeight });
+    const measure = () =>
+      setSize((prev) =>
+        prev.width === node.clientWidth && prev.height === node.clientHeight
+          ? prev
+          : { width: node.clientWidth, height: node.clientHeight },
+      );
     measure();
     return observeResize(node, measure);
   });
@@ -217,7 +222,12 @@ export function OrchestratorWorkspace({
   const attachStage = useStableCallback((node: HTMLDivElement | null) => {
     stageRef.current = node;
     if (node === null) return undefined;
-    const measure = () => setStageSize({ width: node.clientWidth, height: node.clientHeight });
+    const measure = () =>
+      setStageSize((prev) =>
+        prev.width === node.clientWidth && prev.height === node.clientHeight
+          ? prev
+          : { width: node.clientWidth, height: node.clientHeight },
+      );
     measure();
     return observeResize(node, measure);
   });
