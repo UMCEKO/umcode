@@ -6,6 +6,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Result from "effect/Result";
 import * as Semaphore from "effect/Semaphore";
@@ -24,6 +25,7 @@ import {
 } from "@t3tools/contracts";
 import type { ReviewGuideStackLayer } from "@t3tools/provider-core/server/textGeneration";
 import { withoutRemoteUrlCredentials } from "@t3tools/shared/cloneUrl";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 
@@ -35,6 +37,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import { PATCH_RENDER_PREFIX_ARGS } from "../vcs/GitVcsDriverCore.ts";
+import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import * as PullRequestService from "./PullRequestService.ts";
 import { ownPullRequestRepositories, pullRequestSyncKey } from "./pullRequestSyncKey.ts";
 import { reviewGuideInputFromPullRequest } from "./pullRequestReviewGuideInput.ts";
@@ -72,6 +75,7 @@ const make = Effect.gen(function* () {
   const textGeneration = yield* TextGeneration.TextGeneration;
   const git = yield* GitVcsDriver.GitVcsDriver;
   const fileSystem = yield* FileSystem.FileSystem;
+  const hostPath = yield* Path.Path;
   const config = yield* ServerConfig.ServerConfig;
   const serviceScope = yield* Effect.scope;
   const random = yield* SecureRandom.SecureRandom;
@@ -147,7 +151,21 @@ const make = Effect.gen(function* () {
     headSha: string,
     stack: PullRequestStack | null,
     runId: string,
+    worktreesDirectory: string,
   ) {
+    const parent = resolveWorktreesDirectory(
+      worktreesDirectory,
+      config.worktreesDir,
+      hostPath,
+      yield* HostProcess.HomeDirectory,
+    );
+    if (parent === null) {
+      return yield* new PullRequestOperationError({
+        operation: "generateReviewGuide",
+        detail: `The worktree location "${worktreesDirectory}" must be an absolute folder on this machine, not a drive root. Change it in Settings → Worktrees.`,
+      });
+    }
+
     // Identity names can be stale; the identity keeps a remote's URL before or after insteadOf.
     const names = yield* git
       .execute({
@@ -299,8 +317,9 @@ const make = Effect.gen(function* () {
       },
       { concurrency: 4 },
     );
+    yield* fileSystem.makeDirectory(parent, { recursive: true });
     const directory = yield* fileSystem.makeTempDirectoryScoped({
-      directory: config.worktreesDir,
+      directory: parent,
       prefix: "review-guide-",
     });
     const path = `${directory}/checkout`;
@@ -397,6 +416,7 @@ const make = Effect.gen(function* () {
       headSha,
       stack,
       runId,
+      settings.worktreesDirectory,
     ).pipe(
       Effect.flatMap((checkout) =>
         Effect.all(

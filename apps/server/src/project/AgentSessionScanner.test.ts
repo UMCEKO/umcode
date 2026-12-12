@@ -76,6 +76,7 @@ interface ScannerTestInput {
   readonly piAgentDir?: string;
   readonly importedWorkspaceRoots?: ReadonlyArray<string>;
   readonly configBaseDir?: string;
+  readonly worktreesDirectory?: string;
   readonly providerInstances?: ContractServerSettings["providerInstances"];
   readonly importedTranscripts?: {
     readonly cwd: string;
@@ -114,6 +115,7 @@ const layerScannerTest = (input: ScannerTestInput) =>
     Layer.provide(
       Layer.mergeAll(
         ServerSettings.layerTest({
+          worktreesDirectory: input.worktreesDirectory ?? "",
           providerInstances: {
             [ProviderInstanceId.make("claudeAgent")]: {
               driver: ProviderDriverKind.make("claudeAgent"),
@@ -1393,6 +1395,116 @@ it.layer(NodeServices.layer)("AgentSessionScanner", (it) => {
         const result = yield* runScan({ claudeHomePath, codexHomePath, configBaseDir });
 
         expect(result.candidates).toEqual([]);
+      }),
+    );
+
+    it.effect(
+      "excludes sandboxes in the custom worktree location but offers its own projects",
+      () =>
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const fileSystem = yield* FileSystem.FileSystem;
+          const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+          const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+          // The OS temp folder is a link on macOS, and scratch roots are excluded by name.
+          const worktreesDirectory = yield* fileSystem.realPath(
+            yield* makeTempDir("t3code-scanner-custom-"),
+          );
+
+          // A handoff's worktree is named after the branch, so only its gitfile marks it.
+          const mainCheckout = yield* makeTempDir("t3code-scanner-main-");
+          const handoffGitDir = path.join(mainCheckout, ".git", "worktrees", "handoff");
+          yield* fileSystem.makeDirectory(handoffGitDir, { recursive: true });
+          yield* fileSystem.writeFileString(path.join(handoffGitDir, "commondir"), "../..\n");
+          yield* fileSystem.writeFileString(path.join(mainCheckout, ".git", "config"), "[core]\n");
+          const handoff = path.join(worktreesDirectory, "t3code", "handoff");
+          yield* fileSystem.makeDirectory(handoff, { recursive: true });
+          yield* fileSystem.writeFileString(
+            path.join(handoff, ".git"),
+            `gitdir: ${handoffGitDir}\n`,
+          );
+          const named = path.join(worktreesDirectory, "t3code", "feature-0123456789abcdef");
+          // A task folder holds one checkout per repository.
+          const inTaskFolder = path.join(
+            worktreesDirectory,
+            "shop",
+            "main-0123456789abcdef-2",
+            "api",
+          );
+
+          const project = path.join(worktreesDirectory, "my-project");
+          const nested = path.join(worktreesDirectory, "acme", "app");
+          const deeper = path.join(nested, "packages", "web");
+          yield* fileSystem.makeDirectory(path.join(nested, ".git"), { recursive: true });
+          const cwds = [
+            handoff,
+            path.join(handoff, "src"),
+            named,
+            inTaskFolder,
+            project,
+            nested,
+            deeper,
+          ];
+          for (const [index, cwd] of cwds.entries()) {
+            yield* fileSystem.makeDirectory(cwd, { recursive: true });
+            yield* writeTranscript({
+              filePath: path.join(claudeHomePath, "projects", `-slug-${index}`, "a.jsonl"),
+              contents: claudeSessionLine(cwd),
+              mtimeMs: Date.parse("2026-01-01T00:00:00.000Z"),
+            });
+          }
+
+          let handoffGitProbes = 0;
+          const result = yield* runScan({ claudeHomePath, codexHomePath, worktreesDirectory }).pipe(
+            Effect.provideService(FileSystem.FileSystem, {
+              ...fileSystem,
+              stat: (target) => {
+                if (target === path.join(handoff, ".git")) handoffGitProbes += 1;
+                return fileSystem.stat(target);
+              },
+            }),
+          );
+          expect(handoffGitProbes).toBe(1);
+
+          expect(result.candidates.map((candidate) => candidate.path).toSorted()).toEqual(
+            [project, nested, deeper].toSorted(),
+          );
+        }),
+    );
+
+    it.effect("does not probe a custom worktree location that resolves to a filesystem root", () =>
+      Effect.gen(function* () {
+        const path = yield* Path.Path;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const claudeHomePath = yield* makeTempDir("t3code-claude-home-");
+        const codexHomePath = yield* makeTempDir("t3code-codex-home-");
+        const worktreesDirectory = yield* makeTempDir("t3code-root-alias-");
+        const project = yield* fileSystem.realPath(yield* makeTempDir("t3code-project-"));
+        const root = path.parse(project).root;
+        const probe = path.join(
+          root,
+          ...path.relative(root, project).split(path.sep).slice(0, 2),
+          ".git",
+        );
+        let probes = 0;
+        yield* writeTranscript({
+          filePath: path.join(claudeHomePath, "projects", "-slug", "a.jsonl"),
+          contents: claudeSessionLine(project),
+          mtimeMs: Date.parse("2026-01-01T00:00:00.000Z"),
+        });
+        const result = yield* runScan({ claudeHomePath, codexHomePath, worktreesDirectory }).pipe(
+          Effect.provideService(FileSystem.FileSystem, {
+            ...fileSystem,
+            realPath: (target) =>
+              target === worktreesDirectory ? Effect.succeed(root) : fileSystem.realPath(target),
+            stat: (target) => {
+              if (target === probe) probes += 1;
+              return fileSystem.stat(target);
+            },
+          }),
+        );
+        expect(result.candidates.map((candidate) => candidate.path)).toContain(project);
+        expect(probes).toBe(0);
       }),
     );
 

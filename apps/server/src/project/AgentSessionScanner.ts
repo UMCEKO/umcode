@@ -45,6 +45,7 @@ import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import { piHome, resolvePiSessionsDir } from "@t3tools/provider-pi/server/usage";
 import * as ServerSettings from "../serverSettings.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
+import { isFilesystemRoot, makeReadManagedWorktreesDirectories } from "../worktreesDirectory.ts";
 import { parseGitfileTarget } from "./worktreeContainer.ts";
 import {
   createTranscriptJsonReader,
@@ -883,17 +884,23 @@ function normalizeForWorktreeMatch(value: string, caseFold: boolean): string {
   return caseFold ? normalized.toLowerCase() : normalized;
 }
 
-function isT3ManagedWorktree(
-  candidatePath: string,
-  worktreesDir: string,
-  caseFold: boolean,
-): boolean {
-  const normalized = normalizeForWorktreeMatch(candidatePath, caseFold);
-  return (
-    normalized.startsWith(normalizeForWorktreeMatch(worktreesDir, caseFold)) ||
-    normalized.includes("/.t3/worktrees/")
-  );
+interface T3Dirs {
+  readonly baseDir: string;
+  readonly worktreesDir: string;
+  /** Folders from the worktree location setting, which may also hold the user's own projects. */
+  readonly customWorktreesDirs: ReadonlyArray<string>;
 }
+
+/** T3's folders as configured and with links resolved, read once per scan or import. */
+interface ScanT3Dirs {
+  readonly configured: T3Dirs;
+  readonly real: T3Dirs;
+  readonly customGitfiles: Map<string, boolean>;
+}
+
+// T3 names its worktree and task folders `<branch>-<16 hex>`, with `-<n>` when that is taken.
+const T3_WORKTREE_NAME = /-[0-9a-f]{16}(?:-\d+)?$/i;
+const LINKED_WORKTREE_GIT_DIR = /[\\/]worktrees[\\/][^\\/]+[\\/]?$/;
 
 // false stops metadata scanning for an excluded rollout, even if later records contain a cwd.
 function extractCwd(parsed: unknown, source: AgentSessionSource): string | null | false {
@@ -979,17 +986,31 @@ export const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const projectStore = yield* ProjectStore.ProjectStoreV2;
   const runtimes = yield* ProviderSessionRuntime.ProviderSessionRuntimeRepository;
-  const configuredT3Dirs = {
-    baseDir: path.resolve(serverConfig.baseDir),
-    worktreesDir: path.resolve(serverConfig.worktreesDir),
-  };
+  const readManagedWorktreesDirectories = yield* makeReadManagedWorktreesDirectories;
   // Resolved candidates are compared with T3's folders as resolved too, so a symlinked base still matches.
   const realPathOf = (directory: string) =>
     fileSystem.realPath(directory).pipe(Effect.orElseSucceed(() => directory));
-  const realT3Dirs = {
-    baseDir: yield* realPathOf(configuredT3Dirs.baseDir),
-    worktreesDir: yield* realPathOf(configuredT3Dirs.worktreesDir),
-  };
+  const readT3Dirs: Effect.Effect<ScanT3Dirs> = Effect.gen(function* () {
+    const configured: T3Dirs = {
+      baseDir: path.resolve(serverConfig.baseDir),
+      worktreesDir: path.resolve(serverConfig.worktreesDir),
+      customWorktreesDirs: (yield* readManagedWorktreesDirectories).filter(
+        (directory) => directory !== serverConfig.worktreesDir,
+      ),
+    };
+    const realCustomDirs = new Map<string, string>();
+    for (const directory of yield* Effect.forEach(configured.customWorktreesDirs, realPathOf)) {
+      if (isFilesystemRoot(directory, path)) continue;
+      const key = normalizeForWorktreeMatch(directory, path.sep === "\\");
+      if (!realCustomDirs.has(key)) realCustomDirs.set(key, directory);
+    }
+    const real: T3Dirs = {
+      baseDir: yield* realPathOf(configured.baseDir),
+      worktreesDir: yield* realPathOf(configured.worktreesDir),
+      customWorktreesDirs: [...realCustomDirs.values()],
+    };
+    return { configured, real, customGitfiles: new Map() };
+  });
   const platform = yield* HostProcess.Platform;
   const isWindows = platform === "win32";
   const foldWorktreeCase = isWindows;
@@ -1013,13 +1034,6 @@ export const make = Effect.gen(function* () {
         normalizeForWorktreeMatch(ancestor, foldWorktreeCase),
       ),
     );
-  const isT3OwnedPath = (candidatePath: string, t3Dirs = configuredT3Dirs) =>
-    normalizeForWorktreeMatch(candidatePath, foldWorktreeCase).startsWith(
-      normalizeForWorktreeMatch(t3Dirs.baseDir, foldWorktreeCase),
-    ) || isT3ManagedWorktree(candidatePath, t3Dirs.worktreesDir, foldWorktreeCase);
-  const isExcludedProjectPath = (candidatePath: string, t3Dirs = configuredT3Dirs) =>
-    isScratchPath(candidatePath) || isT3OwnedPath(candidatePath, t3Dirs);
-
   const listDirectory = (directory: string) =>
     fileSystem.readDirectory(directory).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
 
@@ -1053,6 +1067,63 @@ export const make = Effect.gen(function* () {
     });
   });
 
+  /**
+   * Whether a path sits in a T3 entry, `<folder>/<repo>/<name>`, of a worktree location from the
+   * settings. That folder may also hold the user's own projects, so depth alone proves nothing:
+   * the entry has T3's naming, or is a linked worktree.
+   */
+  const isInCustomWorktree = Effect.fnUntraced(function* (
+    candidatePath: string,
+    directory: string,
+    customGitfiles: Map<string, boolean>,
+  ) {
+    const relative = path.relative(directory, candidatePath);
+    const [repo, name] = relative.split(path.sep);
+    if (path.isAbsolute(relative) || repo === ".." || name === undefined) return false;
+    if (T3_WORKTREE_NAME.test(name)) return true;
+    const worktree = path.join(directory, repo!, name);
+    const gitPath = path.join(worktree, ".git");
+    const key = normalizeForWorktreeMatch(gitPath, foldWorktreeCase);
+    const cached = customGitfiles.get(key);
+    if (cached !== undefined) return cached;
+    const stats = yield* statOption(gitPath);
+    const target =
+      Option.isSome(stats) && stats.value.type === "File"
+        ? parseGitfileTarget((yield* readGitFiles([gitPath])).get(gitPath) ?? "")
+        : undefined;
+    const linked =
+      target !== undefined && LINKED_WORKTREE_GIT_DIR.test(path.resolve(worktree, target));
+    customGitfiles.set(key, linked);
+    return linked;
+  });
+  const isT3OwnedPath = Effect.fnUntraced(function* (
+    candidatePath: string,
+    dirs: T3Dirs,
+    customGitfiles: Map<string, boolean>,
+  ) {
+    const normalized = normalizeForWorktreeMatch(candidatePath, foldWorktreeCase);
+    if (
+      normalized.startsWith(normalizeForWorktreeMatch(dirs.baseDir, foldWorktreeCase)) ||
+      normalized.startsWith(normalizeForWorktreeMatch(dirs.worktreesDir, foldWorktreeCase)) ||
+      normalized.includes("/.t3/worktrees/")
+    ) {
+      return true;
+    }
+    for (const directory of dirs.customWorktreesDirs) {
+      if (yield* isInCustomWorktree(candidatePath, directory, customGitfiles)) return true;
+    }
+    return false;
+  });
+  const isExcludedProjectPath = Effect.fnUntraced(function* (
+    candidatePath: string,
+    dirs: T3Dirs,
+    customGitfiles: Map<string, boolean>,
+  ) {
+    return (
+      isScratchPath(candidatePath) || (yield* isT3OwnedPath(candidatePath, dirs, customGitfiles))
+    );
+  });
+
   const directoryIdentity = Effect.fn("AgentSessionScanner.directoryIdentity")(function* (
     target: string,
     knownStats?: FileSystem.File.Info,
@@ -1071,15 +1142,20 @@ export const make = Effect.gen(function* () {
   /** Stats a directory that may be offered as a project, or none when it is missing or excluded. */
   const projectDirectoryStats = Effect.fn("AgentSessionScanner.projectDirectoryStats")(function* (
     directory: string,
+    t3Dirs: ScanT3Dirs,
   ) {
-    if (isExcludedProjectPath(directory)) return Option.none<FileSystem.File.Info>();
+    if (yield* isExcludedProjectPath(directory, t3Dirs.configured, t3Dirs.customGitfiles)) {
+      return Option.none<FileSystem.File.Info>();
+    }
     const stats = yield* statOption(directory);
     if (Option.isNone(stats) || stats.value.type !== "Directory") return Option.none();
     const realPath = yield* fileSystem
       .realPath(directory)
       .pipe(Effect.orElseSucceed(() => directory));
     // Symlinks can disguise excluded worktree paths; re-check their targets.
-    return isExcludedProjectPath(realPath, realT3Dirs) ? Option.none() : stats;
+    return (yield* isExcludedProjectPath(realPath, t3Dirs.real, t3Dirs.customGitfiles))
+      ? Option.none()
+      : stats;
   });
 
   // Paths whose own read outlived the deadline, mapped to when they may be read
@@ -1167,7 +1243,7 @@ export const make = Effect.gen(function* () {
         continue;
       }
       const gitDir = path.resolve(directory, target);
-      if (/[\\/]worktrees[\\/][^\\/]+[\\/]?$/.test(gitDir)) {
+      if (LINKED_WORKTREE_GIT_DIR.test(gitDir)) {
         linkedWorktrees.push({ directory, gitDir });
       } else repositories.push({ directory, gitDir, worktreeGitDir: null });
     }
@@ -1218,12 +1294,12 @@ export const make = Effect.gen(function* () {
 
   /** Maps each directory to the project it counts toward: a linked worktree counts toward its main checkout. */
   const resolveDirectoryProjects = Effect.fn("AgentSessionScanner.resolveDirectoryProjects")(
-    function* (resolvedDirectories: ReadonlyArray<string>) {
+    function* (resolvedDirectories: ReadonlyArray<string>, t3Dirs: ScanT3Dirs) {
       // Stat every directory first so one batch reads all git identities.
       const directories = new Map<string, Option.Option<FileSystem.File.Info>>();
       for (const resolved of resolvedDirectories) {
         if (directories.has(resolved)) continue;
-        directories.set(resolved, yield* projectDirectoryStats(resolved));
+        directories.set(resolved, yield* projectDirectoryStats(resolved, t3Dirs));
       }
       const directoryGitIdentities = yield* readGitIdentities(
         Array.from(directories).flatMap(([directory, stats]) =>
@@ -1246,7 +1322,9 @@ export const make = Effect.gen(function* () {
         } else if (gitIdentity._tag === "Worktree") {
           const { mainCheckout } = gitIdentity;
           const mainStats =
-            mainCheckout === null ? Option.none() : yield* projectDirectoryStats(mainCheckout);
+            mainCheckout === null
+              ? Option.none()
+              : yield* projectDirectoryStats(mainCheckout, t3Dirs);
           projects.set(
             resolved,
             mainCheckout !== null && Option.isSome(mainStats)
@@ -1706,12 +1784,19 @@ export const make = Effect.gen(function* () {
   const projectCwd = Effect.fnUntraced(function* (
     cwd: string,
     projectRoots: ReadonlyArray<string> | undefined,
+    t3Dirs: ScanT3Dirs,
   ) {
     if (projectRoots === undefined) return cwd;
     const resolved = path.resolve(expandHomePath(cwd.trim(), homeDir));
-    if (!isScratchPath(resolved) || isT3OwnedPath(resolved)) return cwd;
+    if (
+      !isScratchPath(resolved) ||
+      (yield* isT3OwnedPath(resolved, t3Dirs.configured, t3Dirs.customGitfiles))
+    )
+      return cwd;
     const realCwd = yield* realPathOf(resolved);
-    return isT3OwnedPath(realCwd, realT3Dirs) ? cwd : projectRoots[0]!;
+    return (yield* isT3OwnedPath(realCwd, t3Dirs.real, t3Dirs.customGitfiles))
+      ? cwd
+      : projectRoots[0]!;
   });
 
   const discoverCodexTranscripts = Effect.fn("AgentSessionScanner.discoverCodexTranscripts")(
@@ -1855,6 +1940,7 @@ export const make = Effect.gen(function* () {
       string,
       ReadonlyArray<{ readonly cwd: string; readonly source: AgentSessionImportSource }>
     >,
+    t3Dirs: ScanT3Dirs,
   ) {
     const byOwnerAndCwd = new Map<
       string,
@@ -1881,7 +1967,7 @@ export const make = Effect.gen(function* () {
             sameTranscriptIdentity(imported.source, transcript.identity),
         )?.cwd ?? (yield* readCwd(source, transcript, budget));
       if (rolloutCwd === null || rolloutCwd === false) continue;
-      const cwd = yield* projectCwd(rolloutCwd, transcript.projectRoots);
+      const cwd = yield* projectCwd(rolloutCwd, transcript.projectRoots, t3Dirs);
       const key = `${transcript.providerInstanceId}\0${cwd}`;
       const existing = byOwnerAndCwd.get(key);
       if (existing) {
@@ -1909,7 +1995,9 @@ export const make = Effect.gen(function* () {
     }));
   });
 
-  const collectCandidates = Effect.fn("AgentSessionScanner.collectCandidates")(function* () {
+  const collectCandidates = Effect.fn("AgentSessionScanner.collectCandidates")(function* (
+    t3Dirs: ScanT3Dirs,
+  ) {
     const settings = yield* serverSettings.getSettings.pipe(
       Effect.mapError((cause) => new AgentSessionScanError({ operation: "read-settings", cause })),
     );
@@ -2076,6 +2164,7 @@ export const make = Effect.gen(function* () {
           selectedTranscripts,
           metadataBudget,
           importedByFile,
+          t3Dirs,
         )),
       );
       metadataTruncated ||= metadataBudget.truncated;
@@ -2087,7 +2176,9 @@ export const make = Effect.gen(function* () {
   let cachedCandidates: Effect.Success<ReturnType<typeof collectCandidates>> | null = null;
 
   const scan: AgentSessionScanner["Service"]["scan"] = Effect.gen(function* () {
-    cachedCandidates = yield* collectCandidates();
+    // Read per run, so a changed setting applies without a restart.
+    const t3Dirs = yield* readT3Dirs;
+    cachedCandidates = yield* collectCandidates(t3Dirs);
     const { candidates: raw, truncated } = cachedCandidates;
 
     const merged = new Map<
@@ -2105,6 +2196,7 @@ export const make = Effect.gen(function* () {
         const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
         return path.isAbsolute(expanded) ? [path.resolve(expanded)] : [];
       }),
+      t3Dirs,
     );
 
     for (const candidate of raw) {
@@ -2188,9 +2280,13 @@ export const make = Effect.gen(function* () {
     workspaceRoot: string,
     completedSources: ReadonlyArray<AgentSessionImportSource>,
   ) {
+    const t3Dirs = yield* readT3Dirs;
     const root = path.resolve(expandHomePath(workspaceRoot, homeDir));
     const realRoot = yield* fileSystem.realPath(root).pipe(Effect.orElseSucceed(() => root));
-    if (isExcludedProjectPath(root) || isExcludedProjectPath(realRoot, realT3Dirs)) {
+    if (
+      (yield* isExcludedProjectPath(root, t3Dirs.configured, t3Dirs.customGitfiles)) ||
+      (yield* isExcludedProjectPath(realRoot, t3Dirs.real, t3Dirs.customGitfiles))
+    ) {
       return Stream.empty;
     }
     const rootIdentity = yield* directoryIdentity(root);
@@ -2199,7 +2295,7 @@ export const make = Effect.gen(function* () {
 
     // Imports recorded since a budget-truncated collection can free budget for transcripts it cut off.
     if (cachedCandidates === null || cachedCandidates.metadataTruncated) {
-      cachedCandidates = yield* collectCandidates();
+      cachedCandidates = yield* collectCandidates(t3Dirs);
     }
     const { candidates } = cachedCandidates;
 
@@ -2208,13 +2304,13 @@ export const make = Effect.gen(function* () {
       const expanded = expandHomePath(candidate.cwd.trim(), homeDir);
       return path.isAbsolute(expanded) ? [path.resolve(expanded)] : [];
     });
-    const directoryProjects = yield* resolveDirectoryProjects(candidateDirectories);
+    const directoryProjects = yield* resolveDirectoryProjects(candidateDirectories, t3Dirs);
     const belongsToRoot = Effect.fn("AgentSessionScanner.belongsToRoot")(function* (
       resolved: string,
     ) {
       if ((yield* directoryIdentity(resolved)) === rootIdentity) return true;
       if (!directoryProjects.has(resolved)) {
-        const project = (yield* resolveDirectoryProjects([resolved])).get(resolved) ?? null;
+        const project = (yield* resolveDirectoryProjects([resolved], t3Dirs)).get(resolved) ?? null;
         directoryProjects.set(resolved, project);
       }
       return directoryProjects.get(resolved)?.key === rootIdentity;
@@ -2407,7 +2503,7 @@ export const make = Effect.gen(function* () {
             return Option.some<AgentSessionRecentThread>({ _tag: "Skipped" });
           }
           const expandedCwd = expandHomePath(
-            (yield* projectCwd(snapshot.cwd.value, transcript.projectRoots)).trim(),
+            (yield* projectCwd(snapshot.cwd.value, transcript.projectRoots, t3Dirs)).trim(),
             homeDir,
           );
           if (!path.isAbsolute(expandedCwd) || !(yield* belongsToRoot(path.resolve(expandedCwd)))) {

@@ -18,12 +18,15 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as Config from "../config.ts";
+import * as ServerSettings from "../serverSettings.ts";
+import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
 import * as NativeTelemetryClient from "./NativeTelemetryClient.ts";
 
 export class HostResources extends Context.Service<
@@ -332,6 +335,8 @@ const make = Effect.fn("makeHostResources")(function* () {
   const agentScope = yield* AgentScope.AgentScope;
   const nativeTelemetry = yield* NativeTelemetryClient.NativeTelemetryClient;
   const config = yield* Config.ServerConfig;
+  const path = yield* Path.Path;
+  const serverSettings = yield* ServerSettings.ServerSettingsService;
   const levels = yield* Ref.make(CALM);
   const severeSince = yield* Ref.make<HostPressureSevereSince>({});
   const lastSampledAt = yield* Ref.make<number | null>(null);
@@ -397,6 +402,16 @@ const make = Effect.fn("makeHostResources")(function* () {
     } satisfies CpuReading;
   });
 
+  // A configured folder may not exist yet; its nearest existing parent holds the volume it will use.
+  const statfsNearest = (
+    directory: string,
+  ): Promise<{ bavail: number; blocks: number; bsize: number }> =>
+    NodeFSP.statfs(directory).catch((error: NodeJS.ErrnoException) => {
+      const parent = path.dirname(directory);
+      if (error.code !== "ENOENT" || parent === directory) throw error;
+      return statfsNearest(parent);
+    });
+
   // libuv cannot cancel a started `statfs`, so a hung mount gets at most one in flight.
   const pendingStatfs = new Set<string>();
   const readDiskSpace = (directory: string) =>
@@ -404,7 +419,7 @@ const make = Effect.fn("makeHostResources")(function* () {
       if (pendingStatfs.has(directory)) return Promise.resolve(null);
       pendingStatfs.add(directory);
       // An unreadable volume is reported as unknown, not as an error.
-      return NodeFSP.statfs(directory)
+      return statfsNearest(directory)
         .catch(() => null)
         .finally(() => pendingStatfs.delete(directory));
     }).pipe(
@@ -420,11 +435,23 @@ const make = Effect.fn("makeHostResources")(function* () {
       ),
     );
 
+  // Where new worktrees go. Earlier folders are left out: an old full volume would warn forever.
+  const activeWorktreesDirectory = Effect.gen(function* () {
+    const setting = yield* serverSettings.getSettings.pipe(
+      Effect.map((settings) => settings.worktreesDirectory),
+      Effect.orElseSucceed(() => ""),
+    );
+    const home = yield* HostProcess.HomeDirectory;
+    return (
+      resolveWorktreesDirectory(setting, config.worktreesDir, path, home) ?? config.worktreesDir
+    );
+  });
+
   // The volume under the most pressure decides, so a severe small volume is not hidden by a larger one.
   const diskSpace = Effect.gen(function* () {
     const previous = (yield* Ref.get(levels)).disk;
     const volumes = yield* Effect.forEach(
-      [...new Set([config.baseDir, config.worktreesDir])],
+      [...new Set([config.baseDir, yield* activeWorktreesDirectory])],
       readDiskSpace,
       { concurrency: "unbounded" },
     );
