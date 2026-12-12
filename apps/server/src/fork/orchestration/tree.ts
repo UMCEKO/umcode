@@ -69,6 +69,7 @@ export interface TreeRequest {
   readonly scopeThreadId: string;
   readonly focus: TreeFocus;
   readonly progress?: boolean;
+  readonly includeEnded?: boolean;
 }
 
 type Threads = ThreadManagementService.ThreadManagementService["Service"];
@@ -119,6 +120,10 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
     request.focus === "leads"
       ? ordered.filter((id) => id === request.scopeThreadId || (children.get(id)?.length ?? 0) > 0)
       : ordered;
+  const visible =
+    request.includeEnded === false
+      ? wanted.filter((id) => id === request.scopeThreadId || byThread.get(id)?.endedAt == null)
+      : wanted;
   const asked = new Map<string, QuestionRow>();
   const toAnswer = new Map<string, number>();
   for (const question of yield* store.questions.openForRoot(
@@ -130,16 +135,16 @@ export const buildTree = Effect.fn("OrchTree.build")(function* (request: TreeReq
     }
     toAnswer.set(question.targetThreadId, (toAnswer.get(question.targetThreadId) ?? 0) + 1);
   }
-  const truncated = wanted.length > TREE_NODE_LIMIT;
+  const truncated = visible.length > TREE_NODE_LIMIT;
   const picked = truncated
     ? yield* pickWithinLimit({
         store,
-        wanted,
+        wanted: visible,
         scopeThreadId: request.scopeThreadId,
         byThread,
         questioned: new Set([...asked.keys(), ...toAnswer.keys()]),
       })
-    : wanted;
+    : visible;
   const owners = new Map<string, Set<string>>();
   for (const id of picked) {
     const row = byThread.get(id);

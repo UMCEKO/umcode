@@ -975,6 +975,7 @@ export type OrchErrorResponse = typeof OrchErrorResponse.Type;
 export const OrchTreeInput = Schema.Struct({
   focus: Schema.optionalKey(Schema.Literals(["all", "leads", "subtree"])),
   threadId: Schema.optionalKey(ThreadId),
+  includeEnded: Schema.optionalKey(Schema.Boolean),
 });
 export type OrchTreeInput = typeof OrchTreeInput.Type;
 

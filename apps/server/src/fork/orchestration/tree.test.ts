@@ -1705,3 +1705,48 @@ it.effect(
     }).pipe(Effect.provide(env(fake)));
   },
 );
+
+it.effect("omits ended members when includeEnded is false and keeps them when true", () => {
+  const fake = new FakeWorld();
+  fake.add("root");
+  fake.child("root", "live", "task-live");
+  fake.child("root", "done", "task-done");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* store.upsertMember({
+      threadId: "live",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      taskId: "task-live",
+      source: "delegate",
+    });
+    yield* store.upsertMember({
+      threadId: "done",
+      rootThreadId: "root",
+      parentThreadId: "root",
+      depth: 1,
+      kind: "subagent",
+      taskId: "task-done",
+      source: "delegate",
+    });
+    yield* store.markEnded("done", "2026-01-01T00:00:00.000Z");
+
+    const liveOnly = yield* buildTree({
+      rootThreadId: "root",
+      scopeThreadId: "root",
+      focus: "all",
+      includeEnded: false,
+    });
+    expect(liveOnly.nodes.map((node) => node.threadId)).toEqual(["root", "live"]);
+
+    const withEnded = yield* buildTree({
+      rootThreadId: "root",
+      scopeThreadId: "root",
+      focus: "all",
+      includeEnded: true,
+    });
+    expect(withEnded.nodes.map((node) => node.threadId)).toEqual(["root", "live", "done"]);
+  }).pipe(Effect.provide(env(fake)));
+});

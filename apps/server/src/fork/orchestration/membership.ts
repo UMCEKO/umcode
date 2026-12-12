@@ -1094,9 +1094,30 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
   }
   if (event.type === "subagent.updated") {
     const task = event.payload;
-    if (task.origin !== "app_owned") return false;
-    const owner = membershipOf(task.threadId);
     const terminal = TERMINAL.has(task.status);
+    if (task.origin !== "app_owned") {
+      if (!terminal || task.childThreadId === null) return false;
+      const child = yield* store.getMember(task.childThreadId);
+      if (child === null || child.endedAt !== null || child.deletedAt !== null) return false;
+      const marked = yield* store.markEnded(task.childThreadId, at);
+      yield* store.questions.cancelAsked(
+        [task.childThreadId],
+        task.status === "cancelled" ? "asker cancelled" : "asker settled",
+        task.status === "cancelled" ? "all" : "non_blocking",
+      );
+      yield* store.releaseByChild({ taskId: task.id, threadId: task.childThreadId }, "terminal");
+      if (marked) {
+        publish({
+          type: "members",
+          rootThreadId: child.rootThreadId,
+          threadIds: [task.childThreadId],
+        });
+        publish({ type: "summary", rootThreadId: child.rootThreadId });
+        yield* notePlanThreadEnded(store, child.rootThreadId, publish);
+      }
+      return marked;
+    }
+    const owner = membershipOf(task.threadId);
     const rootThreadId =
       owner?.rootThreadId ?? (terminal ? yield* durableRootOf(task.threadId) : undefined);
     if (rootThreadId === undefined) return false;
@@ -1268,6 +1289,23 @@ const applyStoredEvent = Effect.fn("OrchMembership.applyEvent")(function* (
     }
     return member !== undefined || root !== null;
   }
+  if (event.type === "thread.settled") {
+    const id = event.threadId;
+    const settled = event.payload.settledOverride === "settled" || event.payload.settledAt !== null;
+    if (!settled) return false;
+    const member = yield* store.getMember(id);
+    if (member === null || member.deletedAt !== null) return false;
+    const marked = yield* store.markEnded(id, at);
+    yield* store.questions.cancelAsked([id], "asker settled", "non_blocking");
+    yield* store.releaseByChild({ threadId: id }, "terminal");
+    if (marked) {
+      publish({ type: "members", rootThreadId: member.rootThreadId, threadIds: [id] });
+      publish({ type: "summary", rootThreadId: member.rootThreadId });
+      yield* notePlanThreadEnded(store, member.rootThreadId, publish);
+      defer(Effect.sync(() => requestBubble(member.parentThreadId)));
+    }
+    return marked;
+  }
   return false;
 });
 
@@ -1329,7 +1367,7 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
       .pipe(Effect.mapError(storeFailure));
     const latestOf = new Map<string, (typeof records.subagents)[number]>();
     for (const task of records.subagents) {
-      if (task.origin !== "app_owned" || task.childThreadId === null) continue;
+      if (task.childThreadId === null) continue;
       const held = latestOf.get(task.childThreadId);
       if (held === undefined || laterTask(task, held)) latestOf.set(task.childThreadId, task);
     }
@@ -1355,7 +1393,11 @@ const scanRoot = Effect.fn("OrchMembership.scanRoot")(function* (
           source,
         ),
       );
-      if (TERMINAL.has(latestOf.get(child)?.status ?? "") && (yield* store.markEnded(child, at))) {
+      const settled = shell.settledAt !== null || shell.settledOverride === "settled";
+      if (
+        (settled || TERMINAL.has(latestOf.get(child)?.status ?? "")) &&
+        (yield* store.markEnded(child, at))
+      ) {
         endedAny = true;
       }
       queue.push({ id: child, depth: next.depth + 1 });

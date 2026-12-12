@@ -34,7 +34,7 @@ import { OrchTreeInput, OrchTreeResult } from "./wire.ts";
 
 const OrchTreeTool = Tool.make("t3_orch_tree", {
   description:
-    "The orchestration tree under this thread: every delegated agent and script worker, with role, status, model and token use. Structure only, no transcripts. `focus` all (default), leads or subtree; `threadId` must be you or one of your descendants.",
+    "The orchestration tree under this thread: every delegated agent and script worker, with role, status, model and token use. Structure only, no transcripts. `focus` all (default), leads or subtree; `threadId` must be you or one of your descendants; `includeEnded` (default false) omits ended/settled children unless true.",
   parameters: OrchTreeInput,
   success: OrchTreeResult,
   failure: OrchestratorMcpFailure,
@@ -73,6 +73,7 @@ const handle = Effect.fn("orchestration.tree")(
       rootThreadId: caller.membership.rootThreadId,
       scopeThreadId,
       focus: input.focus ?? "all",
+      includeEnded: input.includeEnded ?? false,
     });
     return {
       rootThreadId: ThreadId.make(caller.membership.rootThreadId),

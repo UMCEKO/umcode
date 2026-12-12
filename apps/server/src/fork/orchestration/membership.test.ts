@@ -2298,3 +2298,61 @@ it.effect("reads persisted roles when the cache loads, before any background ref
     expect(effectiveCanDelegate("boss")).toBe(false);
   }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
 });
+
+it.effect("removes a settled subagent member from the active count", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  world.child("root", "c1", "task-c1");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* handleStoredEvent(created("c1", "root"));
+    expect(yield* store.activeCount("root")).toBe(1);
+    const handled = yield* handleStoredEvent(
+      stored(2, "thread.settled", "c1", {
+        id: "c1",
+        settledOverride: "settled",
+        settledAt: DateTime.makeUnsafe("2026-01-03T00:00:00.000Z"),
+      }),
+    );
+    expect(handled).toBe(true);
+    expect(yield* store.activeCount("root")).toBe(0);
+    expect((yield* store.getMember("c1"))?.endedAt).not.toBeNull();
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+it.effect("marks a terminal provider_native subagent member ended", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  world.child("root", "native1", "task-native1");
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    yield* handleStoredEvent(created("native1", "root"));
+    expect(yield* store.activeCount("root")).toBe(1);
+    const handled = yield* handleStoredEvent(
+      stored(3, "subagent.updated", "root", {
+        id: "task-native1",
+        threadId: "root",
+        childThreadId: "native1",
+        origin: "provider_native",
+        status: "completed",
+      }),
+    );
+    expect(handled).toBe(true);
+    expect(yield* store.activeCount("root")).toBe(0);
+    expect((yield* store.getMember("native1"))?.endedAt).not.toBeNull();
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
+
+it.effect("scanRoot marks terminal provider_native subagents ended", () => {
+  const world = new FakeWorld();
+  world.add("root");
+  world.child("root", "native2", "task-native2");
+  const task = world.threads.get("root")!.tasks[0] as FakeTask & { origin?: string };
+  task.origin = "provider_native";
+  task.status = "completed";
+  return Effect.gen(function* () {
+    const store = yield* OrchStore;
+    expect((yield* store.getMember("native2"))?.endedAt).not.toBeNull();
+    expect(yield* store.activeCount("root")).toBe(0);
+  }).pipe(Effect.provide(Layer.mergeAll(layerWithRoots(["root"]), world.layer)));
+});
