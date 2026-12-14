@@ -4,6 +4,7 @@ import * as Schema from "effect/Schema";
 
 import packageJson from "../../package.json" with { type: "json" };
 import { BUILD_MIGRATION_HEAD, recordedMigrations } from "../persistence/databaseMigrationHead.ts";
+import { withoutRetiredForkEngineRows } from "../fork/persistence/forkMigrations.ts";
 import { skippedV2Migrations } from "../persistence/Migrations.ts";
 import { reconciledV2PreviewHistory } from "../persistence/reconcileV2PreviewMigration.ts";
 import type * as ProcessRunner from "../processRunner.ts";
@@ -58,14 +59,16 @@ export function runServicePreflight(input: {
     };
   }
 
-  const recorded = recordedMigrations(input.databasePath);
-  if (recorded === null) {
+  const recordedRows = recordedMigrations(input.databasePath);
+  if (recordedRows === null) {
     return {
       status: "blocked",
       version,
       reason: `Could not read this database to confirm t3@${version} supports it.`,
     };
   }
+  // Startup moves rows earlier fork builds wrote under upstream ids, so judge what it will see.
+  const recorded = withoutRetiredForkEngineRows(recordedRows);
   const newer = recorded
     .filter(({ id }) => id > BUILD_MIGRATION_HEAD)
     .map(({ id, name }) => `${id}_${name}`);

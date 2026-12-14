@@ -269,9 +269,11 @@ describe("runMigrations", () => {
       yield* insertThread("thread:deleted", '{"limitRecovery":{"autoResume":true}}', "2026-02-01");
       yield* insertThread("thread:malformed", "not json");
 
+      // The index is a fork migration now, recorded in its own ledger rather than under an upstream id.
+      assert.deepStrictEqual(yield* runMigrations(), []);
       assert.deepStrictEqual(
-        yield* runMigrations(),
-        migrationManifest.filter(([id]) => id === 128),
+        yield* sql`SELECT name FROM umcode_schema_migrations WHERE name = 'ThreadScanIndexes'`,
+        [{ name: "ThreadScanIndexes" }],
       );
       assert.deepStrictEqual(yield* indexedThreads, [{ thread_id: "thread:auto" }]);
       yield* insertThread("thread:malformed-after", "{");

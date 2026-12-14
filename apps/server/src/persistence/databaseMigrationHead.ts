@@ -3,6 +3,7 @@ import * as NodeFS from "node:fs";
 import * as NodeSqlite from "node:sqlite";
 
 import { migrationManifest } from "./Migrations.ts";
+import { withoutRetiredForkEngineRows } from "../fork/persistence/forkMigrations.ts";
 
 export const BUILD_MIGRATION_HEAD = Math.max(...migrationManifest.map(([id]) => id));
 
@@ -45,5 +46,5 @@ export function databaseMigrationHead(databasePath: string): number | undefined 
   const recorded = recordedMigrations(databasePath);
   return recorded === null
     ? undefined
-    : Math.max(BUILD_MIGRATION_HEAD, ...recorded.map(({ id }) => id));
+    : Math.max(BUILD_MIGRATION_HEAD, ...withoutRetiredForkEngineRows(recorded).map(({ id }) => id));
 }
